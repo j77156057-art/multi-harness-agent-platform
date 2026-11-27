@@ -146,6 +146,20 @@ class MergeWorker:
     # ---------------------------------------------------------------- merge
 
     def merge(self, *, task_id: str, attempt_id: str, commit: str, branch: str) -> MergeOutcome:
+        """一把锁 + 一次 CAS：两个合并不能同时从同一个 base 出发。
+
+        锁是主防线（串行化，第二个人从第一个人写好的 base 出发）；CAS 是
+        第二道防线（锁文件被绕过或被人手改 ref 时，update-ref 会拒绝而不是
+        覆盖）。实测背景见 ``CanonicalRepo.merge_lock`` 的 docstring。
+        """
+        with self.repo.merge_lock():
+            return self._merge_locked(
+                task_id=task_id, attempt_id=attempt_id, commit=commit, branch=branch
+            )
+
+    def _merge_locked(
+        self, *, task_id: str, attempt_id: str, commit: str, branch: str
+    ) -> MergeOutcome:
         gate = evaluate_merge_gate(
             self.database,
             self.repo,
@@ -191,7 +205,9 @@ class MergeWorker:
                 merge_commit=merge_commit,
             )
             self._record_intent("merge", task_id=task_id, idempotency_key=f"merge:{merge_commit}")
-            self.repo.update_ref(self.repo.integration_ref, merge_commit)
+            self.repo.update_ref(
+                self.repo.integration_ref, merge_commit, expected_old=integration
+            )
             self._set_integration_commit(task_id, merge_commit)
             post_merge = self._run_integration_check(overlay, merge_commit)
 

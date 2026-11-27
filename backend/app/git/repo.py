@@ -33,6 +33,10 @@ INTEGRATION_BRANCH = "integration"
 _ENSURE_LOCK_OPEN_TIMEOUT_S = 5.0
 _ENSURE_LOCK_OPEN_POLL_S = 0.1
 
+#: 合并锁的等待上限。一次合并含 overlay 创建、fetch、git merge、integration
+#: check，十几秒到几分钟；排队方要等得起，但不能无限等（卡死的锁要能报错）。
+MERGE_LOCK_TIMEOUT_S = 300.0
+
 #: Git needs an identity to create the repository's first commit. Scoped to this
 #: process, never written to any config file.
 _IDENTITY = (
@@ -225,12 +229,35 @@ class CanonicalRepo:
         the empty bare repository and race through ``git init``/seed commit,
         leaving ``HEAD.lock`` or the temporary seed repository behind.
         """
-        lock_path = self.path.with_name(self.path.name + ".ensure.lock")
+        with self._flock(".ensure.lock", _ENSURE_LOCK_OPEN_TIMEOUT_S):
+            yield
+
+    @contextmanager
+    def merge_lock(self, *, timeout: float = MERGE_LOCK_TIMEOUT_S) -> Iterator[None]:
+        """Serialize merges into ``integration`` across worker processes.
+
+        两个合并同时开跑时，各自从同一个 base 算出一棵 merge 树，再先后
+        ``update-ref`` —— 后写的把那一个覆盖掉：先合并的交付不在 integration
+        里，任务却已经标成 ``merged``（实测 2026-11-28：两个请求都回
+        ``200 merged``，``concurrent/pi-note.md`` 最后不在树上）。
+
+        CAS（``update_ref(expected_old=...)``）能挡住覆盖，但挡不住两份工作
+        白做一遍，所以先把合并串起来；CAS 留作第二道防线（防锁被绕过）。
+        等待上限比 ensure 长得多：一次合并含 overlay、fetch、merge、
+        integration check，十几秒到几分钟。
+        """
+        with self._flock(".merge.lock", timeout):
+            yield
+
+    @contextmanager
+    def _flock(self, suffix: str, timeout: float) -> Iterator[None]:
+        """按名字取一把跨进程文件锁（Windows ``msvcrt`` / POSIX ``flock``）。"""
+        lock_path = self.path.with_name(self.path.name + suffix)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         # Windows 坑：另一进程持有该锁文件时，open("a+b") 本身就先抛
         # PermissionError，根本轮不到 ``msvcrt.locking`` 的重试阶段。原因与
         # ``app/db/connection.py::_lock_file`` 的注释一致——必须在调用侧重试。
-        deadline = time.monotonic() + _ENSURE_LOCK_OPEN_TIMEOUT_S
+        deadline = time.monotonic() + timeout
         while True:
             try:
                 handle = lock_path.open("a+b")
@@ -238,16 +265,28 @@ class CanonicalRepo:
             except PermissionError as exc:
                 if time.monotonic() >= deadline:
                     raise GitError(
-                        f"could not open the ensure lock {lock_path} within "
-                        f"{_ENSURE_LOCK_OPEN_TIMEOUT_S}s: it appears to be "
+                        f"could not open the lock {lock_path} within "
+                        f"{timeout}s: it appears to be "
                         f"held by another process ({exc})"
                     ) from exc
                 time.sleep(_ENSURE_LOCK_OPEN_POLL_S)
+        acquired = False
         try:
-            _lock_file(handle)
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                # ``_lock_file`` 自己会轮询（Windows ``LK_NBLCK`` 非阻塞），
+                # 传剩余预算，别让它默认的 10s 盖过调用方给的期限。
+                _lock_file(handle, timeout_s=remaining, poll_s=_ENSURE_LOCK_OPEN_POLL_S)
+                acquired = True
+            except (OSError, PermissionError) as exc:
+                raise GitError(
+                    f"could not lock {lock_path} within {timeout}s:"
+                    f" it is held by another process ({exc})"
+                ) from exc
             yield
         finally:
-            _unlock_file(handle)
+            if acquired:
+                _unlock_file(handle)
             handle.close()
 
     def _seed_integration(self) -> None:
@@ -331,9 +370,23 @@ class CanonicalRepo:
             return None
         return proc.stdout
 
-    def update_ref(self, ref: str, commit: str) -> None:
-        """Point ``ref`` at ``commit``. Scheduler-internal, so no hook runs."""
-        run_git("update-ref", ref, commit, cwd=self.path)
+    def update_ref(self, ref: str, commit: str, *, expected_old: str | None = None) -> None:
+        """Point ``ref`` at ``commit``. Scheduler-internal, so no hook runs.
+
+        ``expected_old`` turns this into a compare-and-swap: git refuses the
+        update when the ref no longer points where the caller thought. Pass it
+        **always** when the caller computed its new value from an earlier read
+        of the same ref -- otherwise two merges that started from the same base
+        silently overwrite each other, and the loser's delivery is gone while
+        the platform still reports it as merged (measured 2026-11-28: two
+        concurrent merges both answered ``200 merged``, only the second one
+        reached ``integration``, and ``concurrent/pi-note.md`` was missing from
+        the tree).
+        """
+        argv = ["update-ref", ref, commit]
+        if expected_old is not None:
+            argv.append(expected_old)
+        run_git(*argv, cwd=self.path)
 
     def import_objects(self, agent_gitdir: Path, commit: str) -> None:
         """Fetch objects from an agent gitdir into canonical (ADR-059 step 2)."""
