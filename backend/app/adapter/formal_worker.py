@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from app.adapter import cli_output, presence
+from app.ledger.service import MemoryBookService
 from app.adapter.harnesses.claude_code import ClaudeCodeAdapter
 from app.adapter.harnesses.cli import (
     CliFailed,
@@ -1499,6 +1500,16 @@ def run_one(
     # 上一轮失败留下的断点报告：这一次（重试或别人接手）从断点继续，而不是从零开始。
     handoff = read_handoff_report(evidence / f"{task['task_id']}.handoff.json")
     goal = build_goal(spec, harness_id=harness_id, review=review, handoff=handoff)
+    # 记忆书：把平台替这个窗口记着的清单接在任务单后面。
+    #
+    # 解决的是"会话一长就忘"。模型自己的上下文会被压缩，而平台这边记的是全的；
+    # 每一轮都把未收尾的条目（连同各档计数）塞回去，它就不必靠上一轮有没有
+    # 记得调用登记工具。清单为空时 `prompt_block` 返回空串，任务单一个字不变。
+    ledger_block = MemoryBookService(database).prompt_block(
+        group_id=group, harness_id=harness_id
+    )
+    if ledger_block:
+        goal = goal + "\n\n" + ledger_block
     evidence.mkdir(parents=True, exist_ok=True)
     try:
         outcome = worker.work_on(

@@ -63,6 +63,12 @@ POLICY: dict[str, frozenset[str]] = {
     "task:split": frozenset({HARNESS}),
     "task:release": frozenset({HARNESS}),
     "task:abandon": frozenset({HARNESS}),
+    # 记忆书：窗口自己的任务清单（平台持久化，跨会话压缩不丢）。
+    # 读只读**自己**那本账（harness_id 从令牌取）；写也只写自己 —— 群里别的窗口
+    # 的清单不是共享资源，能读能写就等于把任务书搅在一起。人类两者都可，用来在
+    # 办公室看全貌与补录。
+    "ledger:read": frozenset({HARNESS, HUMAN}),
+    "ledger:write": frozenset({HARNESS, HUMAN}),
     # --- R10 §17 review face (Reviewer is a harness subject) ---
     "review:claim": frozenset({HARNESS}),
     "review:submit": frozenset({HARNESS}),

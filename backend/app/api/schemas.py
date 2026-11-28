@@ -538,3 +538,28 @@ class AssignmentRevokeRequest(BaseModel):
     expected_revision: int = Field(ge=1)
     revoked_by: str = Field(min_length=1)
     reason: str = Field(min_length=1)
+
+
+# ----------------------------------------------------------------- 记忆书
+
+
+class LedgerItemAdd(BaseModel):
+    """登记一条自己的待办。harness 令牌不需要传 harness_id（以令牌为准）。"""
+
+    group_id: str = Field(min_length=1)
+    title: str = Field(min_length=1, max_length=500)
+    status: str = Field(default="todo", max_length=20)
+    reason: str | None = Field(default=None, max_length=2000)
+    task_id: str | None = Field(default=None, max_length=64)
+    #: 只有 human 令牌需要：替他指定的窗口登记。harness 令牌传了也会被忽略。
+    harness_id: str | None = Field(default=None, max_length=100)
+    source: str = Field(default="harness", max_length=20)
+
+
+class LedgerItemUpdate(BaseModel):
+    """改状态。partial / dropped 必须带 reason。"""
+
+    status: str = Field(min_length=1, max_length=20)
+    reason: str | None = Field(default=None, max_length=2000)
+    group_id: str = Field(min_length=1)
+    harness_id: str | None = Field(default=None, max_length=100)

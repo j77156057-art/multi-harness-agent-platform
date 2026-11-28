@@ -37,6 +37,7 @@ from app.admin.service import (
     task_category_for_spec,
 )
 from app.allocation.service import AllocationService
+from app.ledger.service import LedgerError, MemoryBookService
 from app.api import schemas
 from app.api.auth_deps import (
     Principal,
@@ -3957,3 +3958,88 @@ def list_messages(
     rows = rows[:limit]
     last = int(rows[-1]["created_seq"]) if rows else since_seq
     return {"messages": rows, "next_seq": last, "has_more": has_more}
+
+
+# ----------------------------------------------------------------- 记忆书
+
+
+ledger = APIRouter(prefix="/ledger", tags=["ledger"])
+
+
+def _ledger_identity(principal: Principal | None, requested: str | None) -> str:
+    """这本账属于谁。
+
+    harness 只可能是**令牌里的自己**：请求里带的 harness_id 一律忽略。否则一个
+    窗口就能读写别人的清单，"按窗口隔离、防任务书搅在一起"当场失效。
+    human 必须显式点名要看哪个窗口 —— 人类没有自己的账。
+    """
+    if principal is None:
+        raise ApiError("auth.required", 401, "ledger needs a harness or human token")
+    if principal.subject_type == "harness":
+        return principal.subject_id
+    harness_id = str(requested or "").strip()
+    if not harness_id:
+        raise ApiError(
+            "ledger.harness_required",
+            400,
+            "a human token must name the harness_id whose ledger it reads or writes",
+        )
+    return harness_id
+
+
+@ledger.get("")
+def read_ledger(
+    group_id: str,
+    database: DatabaseDep,
+    principal: _guard("ledger:read"),
+    harness_id: str | None = None,
+) -> dict[str, Any]:
+    """读一本账：条目、五档计数、未收尾条数。"""
+    who = _ledger_identity(principal, harness_id)
+    return MemoryBookService(database).summary(group_id=group_id, harness_id=who)
+
+
+@ledger.post("/items")
+def add_ledger_item(
+    body: schemas.LedgerItemAdd,
+    database: DatabaseDep,
+    principal: _guard("ledger:write"),
+) -> dict[str, Any]:
+    who = _ledger_identity(principal, body.harness_id)
+    actor = f"{principal.subject_type}:{principal.subject_id}" if principal else "unknown"
+    try:
+        return MemoryBookService(database).add(
+            group_id=body.group_id,
+            harness_id=who,
+            title=body.title,
+            status=body.status,
+            reason=body.reason,
+            task_id=body.task_id,
+            source=body.source,
+            actor=actor,
+        )
+    except LedgerError as exc:
+        raise ApiError("ledger.rejected", 400, str(exc)) from exc
+
+
+@ledger.patch("/items/{item_id}")
+def update_ledger_item(
+    item_id: str,
+    body: schemas.LedgerItemUpdate,
+    database: DatabaseDep,
+    principal: _guard("ledger:write"),
+) -> dict[str, Any]:
+    who = _ledger_identity(principal, body.harness_id)
+    actor = f"{principal.subject_type}:{principal.subject_id}" if principal else "unknown"
+    try:
+        return MemoryBookService(database).update(
+            group_id=body.group_id,
+            harness_id=who,
+            item_id=item_id,
+            status=body.status,
+            reason=body.reason,
+            actor=actor,
+        )
+    except LedgerError as exc:
+        # 越权与不存在同码：不让调用方借错误信息探别人的账。
+        raise ApiError("ledger.rejected", 400, str(exc)) from exc

@@ -114,6 +114,7 @@ def create_app(database: Database | None = None, repo: CanonicalRepo | None = No
     api.include_router(routes.human)
     api.include_router(routes.review)
     api.include_router(routes.allocation)
+    api.include_router(routes.ledger)
     api.include_router(routes.read)
     # The platform's quota pool: a harness CLI is pointed at these routes when
     # its own provider is out of quota, and the platform answers with a model
