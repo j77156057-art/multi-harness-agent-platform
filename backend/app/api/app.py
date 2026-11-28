@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import APIRouter, FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -64,6 +65,25 @@ _LANDING_HTML = """<!doctype html>
 #: the header as well is what stops a DNS-rebinding page from driving the
 #: scheduler through the browser (docs/prep/MVP-08/README.md D-6 -- internal design doc, not in this repo).
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+
+
+def health_payload(database: Database, *, version: str) -> dict[str, Any]:
+    """``/health`` 的正文（入口与测试共用一份）。
+
+    ``begin_retries`` 是**进程启动以来** ``BEGIN`` 撞上瞬时竞态、重开连接重试的
+    次数（见 ``Database``）。它是读数不是错误数：每次自增都说明那一次已经被兜住
+    了。一直为 0 是常态；持续增长说明这台机器的 WAL 首开很吵，值得看一眼。
+
+    放在顶层而不是 ``config`` 里：这是运行时读数，不是配置。只统计后端这个
+    实例 —— worker 进程各自持有自己的 ``Database``，它们的计数不在这里。
+    """
+    return {
+        "status": "ok",
+        "service": "agent-platform-mvp",
+        "version": version,
+        "config": settings.summary(),
+        "begin_retries": database.begin_retries,
+    }
 
 
 def create_app(database: Database | None = None, repo: CanonicalRepo | None = None) -> FastAPI:

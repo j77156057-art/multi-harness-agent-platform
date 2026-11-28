@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
 from fastapi import FastAPI, HTTPException  # noqa: E402
 
-from app.api.app import create_app  # noqa: E402
+from app.api.app import create_app, health_payload  # noqa: E402
 from app.config import settings  # noqa: E402
 
 app: FastAPI = create_app()
@@ -30,13 +30,12 @@ app: FastAPI = create_app()
 
 @app.get("/health", tags=["ops"])
 async def health() -> dict[str, Any]:
-    """存活探针。刻意不返回任何凭据或路径敏感信息之外的内部状态。"""
-    return {
-        "status": "ok",
-        "service": "agent-platform-mvp",
-        "version": app.version,
-        "config": settings.summary(),
-    }
+    """存活探针。刻意不返回任何凭据或路径敏感信息之外的内部状态。
+
+    正文由 ``app.api.app.health_payload`` 组装（测试直接调它，不必起这个入口
+    模块）。``begin_retries`` 是进程内 ``BEGIN`` 重试计数，见该函数。
+    """
+    return health_payload(app.state.database, version=app.version)
 
 
 @app.get("/spec/status", tags=["ops"])

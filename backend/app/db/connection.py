@@ -10,6 +10,7 @@ from __future__ import annotations
 import errno
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -111,6 +112,16 @@ class Database:
         self.busy_timeout_ms = (
             settings.sqlite_busy_timeout_ms if busy_timeout_ms is None else busy_timeout_ms
         )
+        #: 进程内累计：``BEGIN`` 撞上一次瞬时竞态、重开连接重试的次数。
+        #: 它**不是错误数** —— 每次自增都意味着那一次已经被兜住了。挂在
+        #: ``/health`` 上是为了让"重试到底有没有在生产发生"可见：一直是 0 说明
+        #: 竞态没出现过（或调用量太低），持续增长说明这台机器的 WAL 首开很吵，
+        #: 值得看一眼。
+        #:
+        #: 只统计本实例：后端只有一个（``app.state.database``），worker 各自持有
+        #: 自己的实例，它们的重试不在这个数字里。
+        self.begin_retries = 0
+        self._retry_lock = threading.Lock()
 
     def _open_connection(self) -> sqlite3.Connection:
         """Open and configure one connection (no transaction, no WAL change).
@@ -223,6 +234,8 @@ class Database:
                 attempts += 1
                 if attempts >= _BEGIN_ATTEMPTS or not _retryable_begin_error(exc):
                     raise
+                with self._retry_lock:
+                    self.begin_retries += 1
                 time.sleep(_BEGIN_BACKOFF_S[min(attempts, len(_BEGIN_BACKOFF_S)) - 1])
         try:
             yield conn

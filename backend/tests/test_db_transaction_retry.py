@@ -99,3 +99,35 @@ def test_retries_are_bounded_and_the_original_error_surfaces(tmp_path, monkeypat
 
     assert "readonly" in str(excinfo.value)
     assert state["opened"] == 4, "重试用尽就停（_BEGIN_ATTEMPTS），不无限等"
+    # 4 次尝试 = 1 次原始 + 3 次重开；计数记的是「重开」那三次。
+    assert db.begin_retries == 3
+
+
+def test_the_retry_counter_counts_every_retry(tmp_path, monkeypatch):
+    """计数按「重开一次」算：它是读数，不是错误数。"""
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    assert db.begin_retries == 0
+
+    _flaky_open(monkeypatch, readonly_times=2)
+
+    with db.transaction() as conn:
+        conn.execute("SELECT 1")
+    assert db.begin_retries == 2
+
+
+def test_health_payload_surfaces_the_counter(tmp_path):
+    """``/health`` 的正文里要能直接读到它（顶层的运行时读数，不是配置）。"""
+    from app.api.app import health_payload
+
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    payload = health_payload(db, version="test-1")
+
+    assert payload["status"] == "ok"
+    assert payload["version"] == "test-1"
+    assert payload["begin_retries"] == 0
+    assert "begin_retries" not in payload["config"]
+
+    db.begin_retries = 7
+    assert health_payload(db, version="test-1")["begin_retries"] == 7
