@@ -51,6 +51,7 @@ root) -- declared gaps, per the card.
 from __future__ import annotations
 
 import sqlite3
+import sys
 import uuid
 from datetime import UTC, datetime
 
@@ -59,6 +60,7 @@ from app.claim.transitions import apply_transition
 from app.db.connection import Database
 from app.events.store import EventRecord, EventStore
 from app.lease.service import grant_lease, release_attempt_resources, release_lease
+from app.ledger.service import sync_task_items
 from app.spec import OWNER_STATES, EventKind, TaskStatus
 from app.tasks.service import Conflict, NotFound
 
@@ -724,6 +726,13 @@ class HumanOpsService:
                 "UPDATE reviews SET status = 'expired'" " WHERE task_id = ? AND status = 'claimed'",
                 (task_id,),
             )
+            # 记忆书：取消原因用**人给的那句话**。apply_transition 里那次回写只拿到
+            # 事件名（human_cancel），人的理由在这个函数手上，补一次（只补模板文案，
+            # 模型已经写过的具体理由不覆盖）。
+            try:
+                sync_task_items(conn, task_id=task_id, task_status=nxt.value, reason=reason)
+            except Exception as exc:  # noqa: BLE001 - 账本是旁路，不是取消的前置条件
+                print(f"[ledger] 回写 {task_id} 的取消原因失败：{exc}", file=sys.stderr)
             return {
                 "task_id": task_id,
                 "event": record.event_name,

@@ -1,0 +1,11 @@
+-- 任务账本按 task_id 反查：状态迁移的收口点每条都会问一次「这条任务有人记过吗」。
+--
+-- 为什么要有这条索引：P3 把回写挂在 apply_transition 上（状态机的唯一收口），
+-- 它会跟着每一次 claim / submit / release / abandon / merge / sweep 跑。没有
+-- 索引时那次查询是 memory_book_items 全表扫；账本越长，状态机越慢 —— 而这条
+-- 查询在 99% 的项目上答案是「没有」（账本还没人用），代价却要每一次都付。
+--
+-- 允许 task_id 为 NULL：模型自己加的条目（P3 的 ledger_add）可以不带任务。
+-- 普通索引即可，不为「一个窗口同一条任务只有一条」加唯一约束 —— 重领、改派、
+-- 模型拆步骤都可能在同一条任务下留多条，语义上都是合法的。
+CREATE INDEX IF NOT EXISTS idx_memory_book_items_task ON memory_book_items(task_id);

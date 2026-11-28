@@ -12,12 +12,32 @@ raises :class:`IllegalTransition` instead of quietly writing a new status.
 from __future__ import annotations
 
 import sqlite3
+import sys
 from datetime import UTC, datetime
 
 from app.spec import EventKind, TaskStatus
 from app.state.machine import TransitionTable, default_transition_table
 
 _TABLE: TransitionTable = default_transition_table()
+
+
+def _sync_ledger(conn: sqlite3.Connection, *, task_id: str, status: TaskStatus, reason: str | None) -> None:
+    """任务状态变了，把平台记的那条粗账跟着改。
+
+    为什么挂在**这里**而不是各业务方法里：这是任务状态的唯一收口（claim、
+    submit、release、abandon、merge、sweep、human cancel 都从这里过）。挂在
+    调用方就要挂七八处，少一处就留下一条永远「在做」的僵尸条目 —— 而状态机
+    有 90 多条边，靠人记是记不全的。
+
+    旁路：账本出错不能把一次合法的状态迁移回滚（迁移已经写成，回滚等于平台
+    状态不一致）。但也不静默 —— 打到 stderr，出问题时能看见。
+    """
+    from app.ledger.service import sync_task_items
+
+    try:
+        sync_task_items(conn, task_id=task_id, task_status=status.value, reason=reason)
+    except Exception as exc:  # noqa: BLE001 - 账本是旁路，不是迁移的前置条件
+        print(f"[ledger] 回写 {task_id} 的条目失败：{exc}", file=sys.stderr)
 
 
 class IllegalTransition(RuntimeError):
@@ -156,6 +176,15 @@ def apply_transition(
             conn,
             attempt_id=attempt_id,
             status=closing,
+            reason=attempt_close_reason or event.value,
+        )
+    # 只在新状态真的不同时回写：自环（needs_help 重复报、reclaim 原地）不该
+    # 在账本事件史里刷一条「doing → doing」。
+    if nxt is not current:
+        _sync_ledger(
+            conn,
+            task_id=task_id,
+            status=nxt,
             reason=attempt_close_reason or event.value,
         )
     return nxt

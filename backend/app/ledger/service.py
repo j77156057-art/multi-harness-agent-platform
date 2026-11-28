@@ -56,40 +56,278 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex}"
 
 
+# --------------------------------------------------------------- 状态映射
+
+#: 任务状态 -> 账本条目状态。**只覆盖平台能确定的那部分**：不在这张表里的
+#: 状态（实际上 23 个都在）保持条目不动，硬猜一档只会把清单写错。
+#:
+#: 为什么 approved 算「在做」而不是「完成」：评审通过了但还没合入，人看到的
+#: 应该是"这条活还在路上"；`merged` 才是真的完了。
+TASK_STATUS_TO_ITEM = {
+    "draft": STATUS_TODO,
+    "ready_waiting_deps": STATUS_TODO,
+    "ready": STATUS_TODO,
+    "queued": STATUS_TODO,
+    "claimed": STATUS_DOING,
+    "in_progress": STATUS_DOING,
+    "verifying": STATUS_DOING,
+    "needs_help": STATUS_DOING,
+    "blocked": STATUS_DOING,
+    "changes_requested": STATUS_DOING,
+    "plan_drift": STATUS_DOING,
+    "impl_drift": STATUS_DOING,
+    "awaiting_review": STATUS_DOING,
+    "approved": STATUS_DOING,
+    "merging": STATUS_DOING,
+    "reclaiming": STATUS_DOING,
+    "escalated": STATUS_DOING,
+    "awaiting_human": STATUS_DOING,
+    "merged": STATUS_DONE,
+    "abandoned": STATUS_DROPPED,
+    "cancelled": STATUS_DROPPED,
+    "stale": STATUS_DROPPED,
+    "draft_rejected": STATUS_DROPPED,
+}
+
+#: 收尾时写进 reason 的那句人话（外部没给更好的理由时用它）。
+_DROP_REASON = {
+    "abandoned": "任务被放弃",
+    "cancelled": "任务被取消",
+    "stale": "租约过期，被平台回收",
+    "draft_rejected": "方案被驳回，任务不会执行",
+}
+
+#: 事件名当理由时不算理由：`apply_transition` 在没人给原文时会把事件名递过来
+#: （"abandon" / "lease_expire"），照抄进去等于没写。
+_EVENT_WORDS = frozenset(
+    {
+        "abandon",
+        "cancel",
+        "human_cancel",
+        "queue_cancel",
+        "release",
+        "lease_expire",
+        "stale",
+        "split",
+    }
+)
+
+
+def _drop_reason(task_status: str, reason: str | None) -> str:
+    base = _DROP_REASON.get(task_status, "任务已结束")
+    said = str(reason or "").strip()
+    if not said or said.lower() in _EVENT_WORDS:
+        return base
+    return f"{base}：{said}"
+
+
+def ensure_book(conn: sqlite3.Connection, *, group_id: str, harness_id: str) -> str:
+    """拿这本账的 id；没有就建（跨 attempt 累积，不按 attempt 分段）。"""
+    row = conn.execute(
+        "SELECT book_id FROM memory_books WHERE group_id = ? AND harness_id = ?",
+        (group_id, harness_id),
+    ).fetchone()
+    if row is not None:
+        return str(row["book_id"])
+    project = conn.execute(
+        "SELECT project_id FROM groups WHERE group_id = ?", (group_id,)
+    ).fetchone()
+    if project is None:
+        raise LedgerError(f"unknown group: {group_id}")
+    book_id = _new_id("mb")
+    now = _now()
+    conn.execute(
+        "INSERT INTO memory_books(book_id, project_id, group_id, harness_id,"
+        " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (book_id, str(project["project_id"]), group_id, harness_id, now, now),
+    )
+    return book_id
+
+
+def _set_item_status(
+    conn: sqlite3.Connection,
+    *,
+    book_id: str,
+    item_id: str,
+    from_status: str,
+    to_status: str,
+    reason: str | None,
+    actor: str,
+) -> None:
+    """改一条的状态并留事件（回写与重领共用）。"""
+    now = _now()
+    conn.execute(
+        "UPDATE memory_book_items SET status = ?, reason = ?, updated_at = ? WHERE item_id = ?",
+        (to_status, reason, now, item_id),
+    )
+    conn.execute(
+        "INSERT INTO memory_book_events(event_id, book_id, item_id, kind,"
+        " from_status, to_status, reason, actor, at)"
+        " VALUES (?, ?, ?, 'status', ?, ?, ?, ?, ?)",
+        (_new_id("me"), book_id, item_id, from_status, to_status, reason, actor, now),
+    )
+    conn.execute("UPDATE memory_books SET updated_at = ? WHERE book_id = ?", (now, book_id))
+
+
+def _snapshot_title(conn: sqlite3.Connection, *, task_id: str, snapshot_id: str | None) -> str:
+    """条目标题从**方案快照**里取。
+
+    为什么不在 ``tasks`` 表上：那张表没有 title 列，标题一直是方案里的东西
+    （``plan_snapshots.content_json`` 的 tasks[].title）。快照是认领时锁定的
+    那一版 —— 方案后来改了，也不该把已经在做的那条改名。
+    """
+    if not snapshot_id:
+        return ""
+    row = conn.execute(
+        "SELECT content_json FROM plan_snapshots WHERE snapshot_id = ?", (snapshot_id,)
+    ).fetchone()
+    if row is None:
+        return ""
+    import json
+
+    try:
+        document = json.loads(str(row["content_json"]))
+    except ValueError:
+        return ""
+    for item in (document.get("tasks") if isinstance(document, dict) else None) or []:
+        if isinstance(item, dict) and str(item.get("id") or "") == task_id:
+            return str(item.get("title") or "").strip()
+    return ""
+
+
+def record_task_claim(
+    conn: sqlite3.Connection,
+    *,
+    group_id: str,
+    harness_id: str,
+    task_id: str,
+    title: str = "",
+    snapshot_id: str | None = None,
+) -> bool:
+    """任务开工：在窗口账本里记一条。返回是否**新建**。
+
+    幂等：同一窗口同一任务只留一条 `source='platform'` 的粗账。重领（release
+    后又 claim、返工 claim_for_revision）不新增，把已有那条拉回「在做」——
+    否则一条活被放开三次，清单里就出现三条一模一样的。
+
+    只记 `source='platform'`：模型自己拆的步骤（P3 的 ledger_add）不能被平台的
+    粗账覆盖，反过来也一样 —— 两边各管各的。
+    """
+    book_id = ensure_book(conn, group_id=group_id, harness_id=harness_id)
+    row = conn.execute(
+        "SELECT item_id, status FROM memory_book_items"
+        " WHERE book_id = ? AND task_id = ? AND source = 'platform'"
+        " ORDER BY seq LIMIT 1",
+        (book_id, task_id),
+    ).fetchone()
+    if row is not None:
+        if str(row["status"]) != STATUS_DOING:
+            _set_item_status(
+                conn,
+                book_id=book_id,
+                item_id=str(row["item_id"]),
+                from_status=str(row["status"]),
+                to_status=STATUS_DOING,
+                reason=None,
+                actor="platform",
+            )
+        return False
+
+    title = str(title or "").strip() or _snapshot_title(
+        conn, task_id=task_id, snapshot_id=snapshot_id
+    )
+    title = title or task_id
+    seq_row = conn.execute(
+        "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM memory_book_items WHERE book_id = ?",
+        (book_id,),
+    ).fetchone()
+    item_id = _new_id("mi")
+    now = _now()
+    conn.execute(
+        "INSERT INTO memory_book_items(item_id, book_id, seq, title, status,"
+        " reason, task_id, source, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, NULL, ?, 'platform', ?, ?)",
+        (item_id, book_id, int(seq_row["next"]), title, STATUS_DOING, task_id, now, now),
+    )
+    conn.execute(
+        "INSERT INTO memory_book_events(event_id, book_id, item_id, kind,"
+        " from_status, to_status, reason, actor, at)"
+        " VALUES (?, ?, ?, 'create', NULL, ?, NULL, 'platform', ?)",
+        (_new_id("me"), book_id, item_id, STATUS_DOING, now),
+    )
+    conn.execute("UPDATE memory_books SET updated_at = ? WHERE book_id = ?", (now, book_id))
+    return True
+
+
+def sync_task_items(
+    conn: sqlite3.Connection, *, task_id: str, task_status: str, reason: str | None
+) -> int:
+    """任务状态变了，把**平台记的那条**跟着改。返回改了几条。
+
+    为什么不让模型自己维护：模型会忘（那正是记忆书要解决的问题），而任务状态
+    是平台写的事实。平台自己那一条粗账永远对得上；模型拆的细条目（P3）不碰 ——
+    一条活拆成五步时，"任务 merged"不等于每一步都做过。
+
+    只在状态真的变化时写事件：`apply_transition` 每条迁移都会调它，自环和
+    原地不动不该在事件史里刷屏。
+    """
+    target = TASK_STATUS_TO_ITEM.get(task_status)
+    if target is None:
+        return 0
+    rows = conn.execute(
+        "SELECT item_id, book_id, status, reason FROM memory_book_items"
+        " WHERE task_id = ? AND source = 'platform'",
+        (task_id,),
+    ).fetchall()
+    if not rows:
+        return 0
+    new_reason = _drop_reason(task_status, reason) if target == STATUS_DROPPED else None
+    changed = 0
+    for row in rows:
+        current = str(row["status"])
+        if current == target:
+            # 已经是对的状态，唯一还要动的情况：先用模板写下的「任务被取消」，
+            # 后来拿到了人的原话（human cancel 在迁移之后才把 reason 递过来）。
+            # 只补 dropped，且只补模板文案，不覆盖人已经写过的具体理由。
+            if target != STATUS_DROPPED or not new_reason:
+                continue
+            if str(row["reason"] or "") not in _DROP_REASON.values():
+                continue
+            if str(row["reason"] or "") == new_reason:
+                continue
+            _set_item_status(
+                conn,
+                book_id=str(row["book_id"]),
+                item_id=str(row["item_id"]),
+                from_status=current,
+                to_status=target,
+                reason=new_reason,
+                actor="platform",
+            )
+            changed += 1
+            continue
+        _set_item_status(
+            conn,
+            book_id=str(row["book_id"]),
+            item_id=str(row["item_id"]),
+            from_status=current,
+            to_status=target,
+            reason=new_reason,
+            actor="platform",
+        )
+        changed += 1
+    return changed
+
+
 class MemoryBookService:
     def __init__(self, database: Database) -> None:
         self.database = database
 
     # ------------------------------------------------------------- 账本
 
-    def _project_of(self, conn: sqlite3.Connection, group_id: str) -> str:
-        row = conn.execute(
-            "SELECT project_id FROM groups WHERE group_id = ?", (group_id,)
-        ).fetchone()
-        if row is None:
-            raise LedgerError(f"unknown group: {group_id}")
-        return str(row["project_id"])
-
     def _book_id(self, conn: sqlite3.Connection, *, group_id: str, harness_id: str) -> str:
-        """拿这本账的 id；没有就建。
-
-        跨 attempt 累积（不按 attempt 分段）：一个窗口的清单是连续的，重开窗口
-        不该把上次列的又忘掉 —— 那正是本功能要解决的场景。
-        """
-        row = conn.execute(
-            "SELECT book_id FROM memory_books WHERE group_id = ? AND harness_id = ?",
-            (group_id, harness_id),
-        ).fetchone()
-        if row is not None:
-            return str(row["book_id"])
-        book_id = _new_id("mb")
-        now = _now()
-        conn.execute(
-            "INSERT INTO memory_books(book_id, project_id, group_id, harness_id,"
-            " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (book_id, self._project_of(conn, group_id), group_id, harness_id, now, now),
-        )
-        return book_id
+        """拿这本账的 id；没有就建（跨 attempt 累积，见 ``ensure_book``）。"""
+        return ensure_book(conn, group_id=group_id, harness_id=harness_id)
 
     # ------------------------------------------------------------- 条目
 
@@ -338,8 +576,9 @@ class MemoryBookService:
         open_items = [i for i in items if str(i["status"]) not in CLOSED]
         if not open_items:
             return (
-                "[任务账本] 平台替你记着 %d 条，全部已收尾（已完成 %d / 放弃 %d）。"
-                "没有未完成的遗留。" % (len(items), counts[STATUS_DONE], counts[STATUS_DROPPED])
+                f"[任务账本] 平台替你记着 {len(items)} 条，全部已收尾"
+                f"（已完成 {counts[STATUS_DONE]} / 放弃 {counts[STATUS_DROPPED]}）。"
+                "没有未完成的遗留。"
             )
         shown = open_items[:max_items]
         lines = []
@@ -351,14 +590,9 @@ class MemoryBookService:
         if more > 0:
             lines.append(f"  … 另有 {more} 条未列出（用平台接口可读全量）")
         header = (
-            "[任务账本] 平台替你保留的清单：未完成 %d 条 / 已完成 %d / 已完成部分 %d / 放弃 %d，"
-            "共 %d 条。这些是你之前列过的，不随对话压缩消失。"
-            % (
-                len(open_items),
-                counts[STATUS_DONE],
-                counts[STATUS_PARTIAL],
-                counts[STATUS_DROPPED],
-                len(items),
-            )
+            f"[任务账本] 平台替你保留的清单：未完成 {len(open_items)} 条 / "
+            f"已完成 {counts[STATUS_DONE]} / 已完成部分 {counts[STATUS_PARTIAL]} / "
+            f"放弃 {counts[STATUS_DROPPED]}，共 {len(items)} 条。"
+            "这些是你之前列过的，不随对话压缩消失。"
         )
         return header + "\n" + "\n".join(lines)

@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-import sqlite3
+import json
 from pathlib import Path
 
 import pytest
@@ -18,11 +18,20 @@ import pytest
 from app.adapter.protocol import HarnessRegistration
 from app.adapter.registry import HarnessRegistry
 from app.auth.tokens import TokenService
+from app.claim.service import ClaimRequest, ClaimService
+from app.claim.transitions import apply_transition
 from app.config import settings
 from app.db.connection import Database
 from app.db.migrations import apply_migrations
-from app.ledger.service import LedgerError, MemoryBookService
+from app.ledger.service import (
+    LedgerError,
+    MemoryBookService,
+    record_task_claim,
+    sync_task_items,
+)
+from app.spec import EventKind, TaskStatus
 from tests.api_support import bootstrap, make_client
+from tests.claim_support import make_database, seed_project, seed_task
 
 GROUP = "g-ledger"
 PROJECT = "p-ledger"
@@ -269,3 +278,180 @@ def test_only_a_human_token_can_read_all_books(tmp_path, monkeypatch):
     )
     assert response.status_code == 403, response.text
     assert response.json()["error"]["code"] == "auth.permission_denied"
+
+
+# ---------------------------------------------------------------- P3 ①②：自动记账
+
+
+def test_claim_opens_exactly_one_platform_item(tmp_path):
+    """开工就记一条：这是「平台替窗口记着」的入口，模型不用记得调工具。"""
+    db = make_database(tmp_path)
+    seed_project(db)
+    seed_task(db)
+    ClaimService(db).claim(
+        ClaimRequest(
+            claim_request_id="cr-1",
+            harness_id="pi",
+            task_ids=("T-1",),
+            partial_allowed=False,
+        )
+    )
+
+    rows = db.read("SELECT * FROM memory_book_items")
+    assert len(rows) == 1
+    item = rows[0]
+    assert item["task_id"] == "T-1"
+    assert item["source"] == "platform"
+    assert item["status"] == "doing"
+    # seed 的任务没有 title：标题兜底成 task_id，不留一条空白条目。
+    assert item["title"] == "T-1"
+    events = db.read("SELECT kind, to_status, actor FROM memory_book_events")
+    assert [(e["kind"], e["to_status"], e["actor"]) for e in events] == [
+        ("create", "doing", "platform")
+    ]
+
+
+def test_record_task_claim_is_idempotent_and_revives_released_items(tmp_path):
+    """重领不新增条目：一条活被放开三次，清单里不能出现三条一模一样的。"""
+    db = make_database(tmp_path)
+    seed_project(db)
+    seed_task(db)
+    with db.transaction() as conn:
+        assert record_task_claim(
+            conn, group_id="G-1", harness_id="pi", task_id="T-1", title="写对照说明"
+        )
+        assert not record_task_claim(
+            conn, group_id="G-1", harness_id="pi", task_id="T-1", title="写对照说明"
+        )
+    rows = db.read("SELECT * FROM memory_book_items")
+    assert len(rows) == 1
+    assert rows[0]["title"] == "写对照说明"
+
+    # 放开之后条目回到 todo；再开工要回到 doing，而不是留在「待办」。
+    with db.transaction() as conn:
+        sync_task_items(conn, task_id="T-1", task_status="ready", reason="release")
+    assert db.read("SELECT status FROM memory_book_items")[0]["status"] == "todo"
+    with db.transaction() as conn:
+        assert not record_task_claim(
+            conn, group_id="G-1", harness_id="pi", task_id="T-1", title="写对照说明"
+        )
+    assert db.read("SELECT status FROM memory_book_items")[0]["status"] == "doing"
+
+
+def _claimed_task(tmp_path, *, task_status: str = "in_progress"):
+    db = make_database(tmp_path)
+    seed_project(db)
+    seed_task(db, status=task_status)
+    with db.transaction() as conn:
+        record_task_claim(
+            conn, group_id="G-1", harness_id="pi", task_id="T-1", title="写对照说明"
+        )
+    return db
+
+
+def test_merge_writes_the_item_done_through_the_state_machine(tmp_path):
+    """回写挂在 apply_transition 上：状态机走到哪，条目就跟到哪。"""
+    db = _claimed_task(tmp_path, task_status="merging")
+    with db.transaction() as conn:
+        apply_transition(
+            conn,
+            task_id="T-1",
+            current=TaskStatus.MERGING,
+            event=EventKind.MERGE_SUCCESS,
+            expected_epoch=0,
+        )
+
+    item = db.read("SELECT * FROM memory_book_items")[0]
+    assert item["status"] == "done"
+    assert item["reason"] is None
+    last = db.read(
+        "SELECT from_status, to_status, actor FROM memory_book_events ORDER BY rowid DESC LIMIT 1"
+    )[0]
+    assert (last["from_status"], last["to_status"], last["actor"]) == (
+        "doing",
+        "done",
+        "platform",
+    )
+
+
+def test_abandon_writes_dropped_with_the_reason_someone_gave(tmp_path):
+    """放弃不是「消失了」：清单上要留下「放弃了，因为…」。"""
+    db = _claimed_task(tmp_path)
+    with db.transaction() as conn:
+        apply_transition(
+            conn,
+            task_id="T-1",
+            current=TaskStatus.IN_PROGRESS,
+            event=EventKind.ABANDON,
+            expected_epoch=0,
+            attempt_close_reason="方案改成不做这一块了",
+        )
+
+    item = db.read("SELECT * FROM memory_book_items")[0]
+    assert item["status"] == "dropped"
+    assert item["reason"] == "任务被放弃：方案改成不做这一块了"
+
+
+def test_release_puts_the_item_back_to_todo_without_a_stale_reason(tmp_path):
+    """放开 = 还没做，不是失败：回到待办，理由必须清掉。"""
+    db = _claimed_task(tmp_path)
+    with db.transaction() as conn:
+        apply_transition(
+            conn,
+            task_id="T-1",
+            current=TaskStatus.IN_PROGRESS,
+            event=EventKind.RELEASE,
+            expected_epoch=0,
+            attempt_close_reason="换个人做",
+        )
+
+    item = db.read("SELECT * FROM memory_book_items")[0]
+    assert item["status"] == "todo"
+    assert item["reason"] is None
+
+
+def test_human_cancel_reason_replaces_the_generic_template(tmp_path):
+    """human cancel 的迁移先写模板，人的原话随后补上 —— 只补模板，不改人写过的。"""
+    db = _claimed_task(tmp_path)
+    with db.transaction() as conn:
+        sync_task_items(conn, task_id="T-1", task_status="cancelled", reason="human_cancel")
+    assert db.read("SELECT reason FROM memory_book_items")[0]["reason"] == "任务被取消"
+
+    with db.transaction() as conn:
+        sync_task_items(conn, task_id="T-1", task_status="cancelled", reason="需求变了")
+    assert (
+        db.read("SELECT reason FROM memory_book_items")[0]["reason"]
+        == "任务被取消：需求变了"
+    )
+
+    # 已经写成具体理由之后，再调一次不会把它改回模板。
+    with db.transaction() as conn:
+        sync_task_items(conn, task_id="T-1", task_status="cancelled", reason="human_cancel")
+    assert (
+        db.read("SELECT reason FROM memory_book_items")[0]["reason"]
+        == "任务被取消：需求变了"
+    )
+
+
+def test_claim_item_title_comes_from_the_plan_snapshot(tmp_path):
+    """标题在方案里，不在 tasks 表上 —— 认领时锁的那一版说了算。"""
+    svc, db = _service(tmp_path)
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO plans(plan_id, group_id, status, plan_hash, created_at)"
+            " VALUES ('plan-1', ?, 'approved', 'h1', '2026-11-28T00:00:00Z')",
+            (GROUP,),
+        )
+        conn.execute(
+            "INSERT INTO plan_snapshots(snapshot_id, plan_id, snapshot_hash, content_json,"
+            " created_at) VALUES ('snap-1', 'plan-1', 'h1', ?, '2026-11-28T00:00:00Z')",
+            (json.dumps({"tasks": [{"id": "FD-1", "title": "写对照说明"}]}),),
+        )
+
+    with db.transaction() as conn:
+        record_task_claim(
+            conn, group_id=GROUP, harness_id="pi", task_id="FD-1", snapshot_id="snap-1"
+        )
+
+    item = db.read("SELECT title FROM memory_book_items")[0]
+    assert item["title"] == "写对照说明"

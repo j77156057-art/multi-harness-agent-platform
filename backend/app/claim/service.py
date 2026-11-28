@@ -21,6 +21,7 @@ import hashlib
 import json
 import shutil
 import sqlite3
+import sys
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -48,6 +49,7 @@ from app.lease.service import (
     release_attempt_resources,
     utc_now,
 )
+from app.ledger.service import record_task_claim
 from app.spec import OWNER_STATES, EventKind, TaskStatus
 
 OUTCOME_CLAIMED = "claimed"
@@ -918,6 +920,20 @@ class ClaimService:
                 amount=budget_amount,
                 now=moment,
             )
+        # 记忆书：这条活进了这个窗口的清单。旁路 —— 账本写失败不能把派活拦住
+        # （清单是给人看的事实，不是派活的先决条件），但要说出来，不静默。
+        try:
+            record_task_claim(
+                conn,
+                group_id=str(task["group_id"]),
+                harness_id=request.harness_id,
+                task_id=task_id,
+                snapshot_id=(
+                    str(task["plan_snapshot_id"]) if task["plan_snapshot_id"] else None
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - 账本不是派活的前置条件
+            print(f"[ledger] 记录 {task_id} 的开工条目失败：{exc}", file=sys.stderr)
         return ClaimItem(
             task_id=task_id,
             outcome=OUTCOME_CLAIMED,
@@ -1179,6 +1195,24 @@ class ClaimService:
                 amount=budget_amount,
                 now=moment,
             )
+        # 记忆书：排在队里的活真正开工的**这一下**也要记。这里手上没有 task 整行
+        # （只有 requester），取一次群与标题；同样幂等，重开只会把条目拉回「在做」。
+        try:
+            row = conn.execute(
+                "SELECT group_id, plan_snapshot_id FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if row is not None:
+                record_task_claim(
+                    conn,
+                    group_id=str(row["group_id"]),
+                    harness_id=requester,
+                    task_id=task_id,
+                    snapshot_id=(
+                        str(row["plan_snapshot_id"]) if row["plan_snapshot_id"] else None
+                    ),
+                )
+        except Exception as exc:  # noqa: BLE001 - 账本不是派活的前置条件
+            print(f"[ledger] 记录 {task_id} 的开工条目失败（排队恢复）：{exc}", file=sys.stderr)
         return ClaimItem(
             task_id=task_id,
             outcome=OUTCOME_CLAIMED,

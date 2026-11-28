@@ -7370,6 +7370,13 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
             ? `<p class="flat-note">最近一次没读到（下面是上一份）：${escape(state.errors.ledger)}</p>`
             : ''
         }
+        ${
+          // 一句来源说明：这张清单里既有平台按任务自动记的（开工 → 收尾），
+          // 也有窗口自己拆的步骤。不说这一句，人会以为"我没让它记过"。
+          booksHtml
+            ? '<p class="flat-note">每条领过的活由平台自动记一条；窗口自己拆的步骤也在这里。</p>'
+            : ''
+        }
         ${booksHtml}
       </details>
     </section>`;
