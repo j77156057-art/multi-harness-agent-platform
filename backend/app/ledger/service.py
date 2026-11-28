@@ -262,6 +262,64 @@ class MemoryBookService:
             "items": items,
         }
 
+    def books(self, *, group_id: str) -> list[dict[str, Any]]:
+        """本群**所有**窗口的账本 —— 只给人看的那一面。
+
+        为什么要有这么一条：右栏如果按窗口逐个问，先得枚举"谁有账本"，就会对
+        每个登记窗口发一次请求，空账本还得在现场过滤（这个项目里登记窗口比真
+        有清单的多得多）。一次查完，一次给全。
+
+        harness 用不到这一面：它只能读自己那本（`items` / `summary`），否则
+        一个窗口就能看见整个项目的清单 —— 隔离当场失效。调用方（路由）负责挡。
+        """
+        rows = self.database.read(
+            "SELECT b.book_id, b.harness_id, b.updated_at AS book_updated_at,"
+            " i.item_id, i.seq, i.title, i.status, i.reason, i.task_id, i.source,"
+            " i.created_at, i.updated_at"
+            " FROM memory_books b"
+            " LEFT JOIN memory_book_items i ON i.book_id = b.book_id"
+            " WHERE b.group_id = ?"
+            " ORDER BY b.harness_id, i.seq",
+            (group_id,),
+        )
+        # 一本账一条记录：按 book_id 归堆。`LEFT JOIN` 保证刚建、还没登记条目的
+        # 账本也在结果里（空账本由界面决定要不要摆，接口不替它筛）。
+        books: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            book_id = str(row["book_id"])
+            book = books.get(book_id)
+            if book is None:
+                book = {
+                    "book_id": book_id,
+                    "harness_id": str(row["harness_id"]),
+                    "updated_at": str(row["book_updated_at"]),
+                    "total": 0,
+                    "counts": {status: 0 for status in STATUSES},
+                    "open": 0,
+                    "items": [],
+                }
+                books[book_id] = book
+            if row["item_id"] is None:
+                continue
+            item = {
+                "item_id": str(row["item_id"]),
+                "seq": int(row["seq"]),
+                "title": str(row["title"]),
+                "status": str(row["status"]),
+                "reason": row["reason"],
+                "task_id": row["task_id"],
+                "source": str(row["source"]),
+                "created_at": str(row["created_at"]),
+                "updated_at": str(row["updated_at"]),
+            }
+            book["items"].append(item)
+            book["total"] += 1
+            book["counts"][item["status"]] = book["counts"].get(item["status"], 0) + 1
+            if item["status"] not in CLOSED:
+                book["open"] += 1
+        # 最近有动静的排前面：人打开面板先要看的是"刚才谁列了东西"。
+        return sorted(books.values(), key=lambda b: b["updated_at"], reverse=True)
+
     def prompt_block(
         self, *, group_id: str, harness_id: str, max_items: int = PROMPT_MAX_ITEMS
     ) -> str:

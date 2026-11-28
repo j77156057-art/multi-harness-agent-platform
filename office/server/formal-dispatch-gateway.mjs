@@ -651,6 +651,16 @@ export function createFormalGateway(config={}){
         if([...url.searchParams.keys()].length)throw fail(400,'unexpected_query');
         json(res,200,await call('/groups/'+encodeURIComponent(groupId)+'/stats'));return true;
       }
+      if(req.method==='GET'&&route==='/ledger/books'){
+        // 本群每个窗口的**任务账本**（平台替它记着的待办清单）。
+        //
+        // 一次全取，不按窗口逐个问：登记窗口比真有清单的多得多，逐个问会发一串
+        // 空请求。平台只放行**人**读这一面（窗口读别人的账等于隔离失效），所以
+        // 这里用操作者自己的凭据，不用管理员/成员身份。
+        if([...url.searchParams.keys()].length)throw fail(400,'unexpected_query');
+        const books=await call('/ledger/books?group_id='+encodeURIComponent(groupId));
+        json(res,200,books);return true;
+      }
       if(req.method==='GET'&&route==='/outputs'){
         // **每个窗口都说了什么**：一次请求看完本群所有活、每一次尝试的 CLI 原话。
         //

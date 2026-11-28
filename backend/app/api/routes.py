@@ -3999,9 +3999,35 @@ def read_ledger(
     return MemoryBookService(database).summary(group_id=group_id, harness_id=who)
 
 
+@ledger.get("/books")
+def read_ledger_books(
+    group_id: str,
+    database: DatabaseDep,
+    principal: _guard("ledger:read"),
+) -> dict[str, Any]:
+    """本群所有窗口的账本 —— **只给人看**。
+
+    窗口读全部账本会直接打穿隔离（一个窗口看见整个项目的清单），所以这里不看
+    权限键、看主体类型：harness 只能走 `GET /ledger?harness_id=`，读自己那本。
+    """
+    # `_guard` 在 off 模式（单账号开发）回 None：那是"没开鉴权"，不是"你是人"。
+    # 这一面必须知道看的人是谁，所以 off 模式下同样拒绝 —— 与单本账那条一致。
+    if principal is None:
+        raise ApiError("auth.required", 401, "ledger needs a human token")
+    if principal.subject_type != "human":
+        raise ApiError(
+            "auth.permission_denied",
+            403,
+            "all ledgers of a group are readable by a human token only",
+        )
+    return {
+        "group_id": group_id,
+        "books": MemoryBookService(database).books(group_id=group_id),
+    }
+
+
 @ledger.post("/items")
-def add_ledger_item(
-    body: schemas.LedgerItemAdd,
+def add_ledger_item(    body: schemas.LedgerItemAdd,
     database: DatabaseDep,
     principal: _guard("ledger:write"),
 ) -> dict[str, Any]:

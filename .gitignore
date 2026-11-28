@@ -46,8 +46,9 @@ credentials.json
 # 3D 场景原型：已从 GitHub 撤下，本机保留（后续再启动计划）
 docs/prototypes/office-anim/
 
-# 运行时锁文件（不是源码）
-canonical.git.ensure.lock
+# 运行时锁文件（不是源码）。两种后缀都算：ensure（建仓）与 merge（合并串行化，
+# 见 788958c）—— 漏了 merge 那个，每次并发合并之后 `git status` 都会多一条未跟踪项。
+canonical.git.*.lock
 
 # 转接模式的信箱（运行时产物：outbox/inbox/archive/returned）
 /relay/

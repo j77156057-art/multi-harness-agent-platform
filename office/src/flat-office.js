@@ -55,6 +55,15 @@ const VERDICT_LABEL = {
   changes_requested: '需要返修',
   rejected: '不通过',
 };
+//: 账本条目状态的说法。前两档是过程，后三档是收尾（其中两档**必须带原因**）。
+//: 「做了一部分」这一档存在的理由：只写"未完成"会把已经做完的那部分也抹掉。
+const LEDGER_STATUS_LABEL = {
+  todo: '没开始',
+  doing: '在做',
+  done: '已完成',
+  partial: '做了一部分',
+  dropped: '放弃',
+};
 // 分配（谁来做这条活）的状态说法。机器的词是 invited/accepted/...，
 // 人要看的是"还没答复 / 已经答应 / 已经开工"。
 const CLAIM_STATE_LABEL = {
@@ -367,7 +376,7 @@ export function mountFlatOffice({ root, project: projectOf, onStart, onStatus, o
     groupBy: restoredView.groupBy || 'person',
     error: null,
     // 各数据域分别记错误；任何失败都保留该域最后一次成功结果。
-    errors: { events: '', availability: '', messages: '', pool: '', plan: '' },
+    errors: { events: '', availability: '', messages: '', pool: '', plan: '', ledger: '' },
     // 上一件「成功了但还没说完」的事（比如刚给某个窗口开好新成员）。
     // 与 error 分开：成功和失败摆同一个框里，人会以为是失败。
     memberNote: '',
@@ -388,6 +397,8 @@ export function mountFlatOffice({ root, project: projectOf, onStart, onStatus, o
     messages: [],
     userKeys: [],
     userKeyPending: null,
+    // 本群各窗口的任务账本（平台替窗口记着的清单）。读不到时保留上一份。
+    ledgerBooks: [],
     // 方案原文那句人话（平台翻的）；跟着方案原文走，方案换了就重翻。
     briefSummary: '',
     briefSummaryFor: '',
@@ -7093,6 +7104,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
     gauge: '<path d="M4 17.5a8 8 0 1 1 16 0"/><path d="M12 17.5l4.2-5.2"/>',
     workers: '<circle cx="8" cy="8" r="3"/><path d="M2.5 19c.6-3 2.7-4.5 5.5-4.5"/><circle cx="17" cy="9" r="2.4"/><path d="M15.5 19c.3-2.4 1.6-3.6 3.5-3.9"/>',
     stamp: '<path d="M5 19.5h14M6.5 16.5h11v-3.2l-2.8-.9-1-4.9a2 2 0 0 0-4 0l-1 4.9-2.2.7z"/>',
+    ledger: '<path d="M6 4.5h11a2 2 0 0 1 2 2v13H8a2 2 0 0 1-2-2z"/><path d="M9 8.5h6M9 12h6M9 15.5h4"/>',
     bell: '<path d="M6.5 9.5a5.5 5.5 0 1 1 11 0c0 3.6 1.4 5 1.4 5H5.1s1.4-1.4 1.4-5z"/><path d="M10 18a2.1 2.1 0 0 0 4 0"/>',
     key: '<circle cx="8" cy="12" r="3.6"/><path d="M11.6 12H21l-2 2.2M17.5 12v2.6"/>',
   };
@@ -7307,6 +7319,62 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       <p class="flat-note">${escape(peakNote(timeline.buckets, pick))}；这段时间共 ${total} 次。</p>`;
   }
 
+  /**
+   * 「任务账本」：平台替每个窗口记着的清单。
+   *
+   * 与「待办事项」不是一回事：那张卡是**平台的活**（谁领了、跑到哪一步），
+   * 这里是**窗口自己列的待办**。会话一压缩，模型就忘了自己列过什么 —— 这份
+   * 不跟着丢，因为它在平台这边，不在它的上下文里。
+   *
+   * 只摆还需要人知道的：未收尾的（没开始/在做）和**带原因**的收尾（做了一部分/
+   * 放弃）。已完成只留计数 —— 一条绿勾占一行，会把真正要看的挤下去。
+   */
+  function ledgerCard() {
+    const books = (state.ledgerBooks || []).filter((book) => Number(book.total || 0) > 0);
+    if (!books.length) return '';
+    const sum = (key) => books.reduce((total, book) => total + Number(book[key] || 0), 0);
+    const booksHtml = books
+      .map((book) => {
+        const counts = book.counts || {};
+        // 每本账最多摊开 6 条：右栏是"一眼看完"的地方，不是日志页。
+        const pending = (book.items || []).filter((item) => item.status !== 'done');
+        const shown = pending.slice(0, 6);
+        const more = pending.length - shown.length;
+        const items = shown
+          .map(
+            (item) => `<li class="flat-ledger-item is-${escape(item.status)}">
+              <span class="flat-ledger-tag is-${escape(item.status)}">${escape(
+                LEDGER_STATUS_LABEL[item.status] || item.status,
+              )}</span>
+              <b>#${escape(String(item.seq))} ${escape(item.title)}</b>
+              ${item.reason ? `<span class="flat-ledger-reason">${escape(item.reason)}</span>` : ''}
+            </li>`,
+          )
+          .join('');
+        return `<div class="flat-ledger-book">
+          <p class="flat-ledger-head"><b>${escape(harnessName(book.harness_id))}</b>
+            <span>未完成 ${Number(book.open || 0)} · 已完成 ${Number(counts.done || 0)} · 部分 ${Number(counts.partial || 0)} · 放弃 ${Number(counts.dropped || 0)}</span>
+          </p>
+          ${items ? `<ul class="flat-list flat-ledger-items">${items}</ul>` : '<p class="flat-note">这本账全部收尾了。</p>'}
+          ${more > 0 ? `<p class="flat-note">另有 ${more} 条没列出。</p>` : ''}
+        </div>`;
+      })
+      .join('');
+    return `<section class="flat-card flat-card-fold flat-card-ledger">
+      <details data-fold="ledger"${state.openFolds.has('ledger') ? ' open' : ''}>
+        <summary>${cardIcon('ledger')}任务账本 · ${
+          sum('open') ? `${sum('open')} 条未完成` : '全部收尾'
+        }</summary>
+        ${
+          state.errors.ledger
+            ? `<p class="flat-note">最近一次没读到（下面是上一份）：${escape(state.errors.ledger)}</p>`
+            : ''
+        }
+        ${booksHtml}
+      </details>
+    </section>`;
+  }
+
   function rail() {
     const wrap = document.createElement('aside');
     wrap.className = 'flat-rail';
@@ -7412,6 +7480,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
              </section>`
           : ''
       }
+      ${ledgerCard()}
       <section class="flat-card flat-card-members">
         <h3>${cardIcon('people')}成员求助</h3>
         ${helps.length
@@ -7947,6 +8016,25 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       // 没连平台的时候这一段没有意义，不该在顶上报错。
       state.userKeys = [];
       state.userKeyPending = null;
+    }
+  }
+
+  // ---------------------------------------------------- 任务账本（记忆书）
+
+  /**
+   * 读本群各窗口的账本。
+   *
+   * 读失败时**保留上一份**并记错误：账本刚被写过、下一轮读失败，不该因此把
+   * 清单从屏幕上抹掉 —— "忘掉"正是这个功能要防的事。空数组只有真的读到空
+   * 才会覆盖（读失败走 catch，碰不到 `state.ledgerBooks`）。
+   */
+  async function loadLedgerBooks() {
+    try {
+      const result = await api('/ledger/books');
+      state.ledgerBooks = Array.isArray(result.books) ? result.books : [];
+      state.errors.ledger = '';
+    } catch (error) {
+      state.errors.ledger = String((error && error.message) || error);
     }
   }
 
@@ -8806,6 +8894,9 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       state.plan = null;
       state.briefSummary = '';
       state.briefSummaryFor = '';
+      // 账本属于上一个项目：不清就会把 A 区窗口的清单摆进 B 区（这正是
+      // 「不同区域的历史混进来」那一类问题）。
+      state.ledgerBooks = [];
       state.error = null;
       state.memberNote = '';
       // 输入框里的半句话也属于上一个项目：换成这个项目自己的（多半是空的）。
@@ -8836,6 +8927,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
         state.availability = [];
         state.pool = null;
         state.plan = null;
+        state.ledgerBooks = [];
         Object.assign(state.projectRequests, { rows: [], loaded: true, loading: false, error: '', actionError: '', busy: '' });
         Object.assign(state.agentApplications, { rows: [], loaded: true, loading: false, for: '', error: '', actionError: '', busy: false });
         state.error = null;
@@ -8940,6 +9032,8 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
         // 助手这一轮做了什么（引擎写在服务器本地的 trace，这里读成摘要）。
         api('/assistant/runs').catch(() => ({ runs: [] })),
         loadUserKeys(),
+        // 本群各窗口的任务账本（平台替窗口记着的清单）。
+        loadLedgerBooks(),
         // 分配轮：有没有一轮开着、哪条活还没定人。读不到就当没有，不编。
         api('/allocation/rounds?state=open')
           .then((data) => {
@@ -9077,6 +9171,10 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
     const agentApplications = `${state.agentApplications.loaded ? 1 : 0}:${state.agentApplications.loading ? 1 : 0}:${
       state.agentApplications.error
     }:${state.agentApplications.actionError}:${state.agentApplications.busy ? 1 : 0}:${JSON.stringify(state.agentApplications.rows)}`;
+    // 账本：条目状态一改（窗口自己回写"做完了/放弃了"）这一屏就要跟着变。
+    const ledger = (state.ledgerBooks || [])
+      .map((book) => `${book.harness_id}:${book.total}:${book.open}:${book.updated_at || ''}`)
+      .join('|');
     return [
       state.source,
       state.loaded ? 1 : 0,
@@ -9095,6 +9193,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       installs,
       projectRequests,
       agentApplications,
+      ledger,
       state.error || '',
       Object.values(state.errors).join('|'),
       state.memberNote || '',

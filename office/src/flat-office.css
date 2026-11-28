@@ -1362,6 +1362,52 @@
 
 .flat-card-fold > button { margin: 0 14px 12px; }
 
+/* 任务账本：「做了一部分 / 放弃」的**原因**要能一眼看到 —— 那正是这张卡
+   存在的理由（"做了一部分，缺写权限"比一个绿勾有用）。所以在标签之外单独
+   占一行，颜色比正文稍重。 */
+.flat-card-ledger .flat-icon { color: #4a5d8a; }
+
+.flat-ledger-book { border-top: 1px solid var(--ao-line-soft); padding: 9px 0 3px; }
+.flat-ledger-book:first-of-type { border-top: 0; padding-top: 2px; }
+
+.flat-ledger-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; margin: 0 0 6px; }
+.flat-ledger-head b { font-size: 12.5px; font-weight: 650; color: var(--ao-ink); }
+.flat-ledger-head span { font-size: 11px; color: var(--ao-ink-faint); }
+
+.flat-ledger-items { gap: 6px; }
+
+/* `.flat-list li` / `.flat-list span` 比单个类名更具体，这里必须带上祖先，
+   否则标签会被列表的默认排法（竖排 + 11px 灰字）盖掉。 */
+.flat-list li.flat-ledger-item { display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: 2px 7px; }
+.flat-ledger-item b { font-size: 12px; font-weight: 550; color: var(--ao-ink); }
+
+.flat-list .flat-ledger-tag {
+  padding: 1px 6px;
+  border: 1px solid var(--ao-line);
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--ao-ink-soft);
+  white-space: nowrap;
+}
+.flat-list .flat-ledger-tag.is-doing { border-color: #c6d8ea; background: #f2f7fc; color: #2f5d8c; }
+.flat-list .flat-ledger-tag.is-partial { border-color: #e8d6b4; background: #fffaf0; color: #8a6524; }
+.flat-list .flat-ledger-tag.is-dropped { border-color: #e2cdcd; background: #fdf5f5; color: #8a4646; }
+
+.flat-list .flat-ledger-reason {
+  grid-column: 2;
+  padding-left: 6px;
+  border-left: 2px solid var(--ao-line);
+  /* 比正文小半号：右栏只有 ~150px 可用，11px 时一句"本机只有 4 核，条件不允许"
+     会折出单字一行。原因要一眼读完，不是拿来研读的。 */
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--ao-ink-soft);
+}
+/* 原因跟着状态上色：一条红边的"为什么放弃"，扫一眼就知道它不是正文。 */
+.flat-list li.flat-ledger-item.is-partial .flat-ledger-reason { border-left-color: #e8d6b4; }
+.flat-list li.flat-ledger-item.is-dropped .flat-ledger-reason { border-left-color: #e2cdcd; }
+
 /* 任务书顶上那句人话：平台把方案原文翻成的一句话。 */
 .flat-brief-summary {
   margin: 0 0 12px;

@@ -15,9 +15,14 @@ from pathlib import Path
 
 import pytest
 
+from app.adapter.protocol import HarnessRegistration
+from app.adapter.registry import HarnessRegistry
+from app.auth.tokens import TokenService
+from app.config import settings
 from app.db.connection import Database
 from app.db.migrations import apply_migrations
 from app.ledger.service import LedgerError, MemoryBookService
+from tests.api_support import bootstrap, make_client
 
 GROUP = "g-ledger"
 PROJECT = "p-ledger"
@@ -176,3 +181,91 @@ def test_prompt_block_is_bounded(tmp_path):
     block = svc.prompt_block(group_id=GROUP, harness_id="pi")
     assert block.count("\n  - ") == 12  # PROMPT_MAX_ITEMS
     assert "另有 8 条未列出" in block
+
+
+def test_books_lists_every_window_of_the_group(tmp_path):
+    """面板那一面：一次查完本群所有账本（含空账本），各档计数与原因都在。"""
+    svc, _ = _service(tmp_path)
+    svc.add(group_id=GROUP, harness_id="pi", title="pi 的第一步")
+    svc.add(group_id=GROUP, harness_id="pi", title="pi 的第二步", status="done")
+    svc.add(
+        group_id=GROUP,
+        harness_id="opencode",
+        title="压测 200 并发",
+        status="partial",
+        reason="本机只有 4 核，条件不允许",
+    )
+
+    books = svc.books(group_id=GROUP)
+    by_window = {book["harness_id"]: book for book in books}
+    assert set(by_window) == {"pi", "opencode"}
+
+    pi = by_window["pi"]
+    assert pi["total"] == 2
+    assert pi["open"] == 1  # done 已收尾，不进 open
+    assert pi["counts"]["done"] == 1
+    assert [item["title"] for item in pi["items"]] == ["pi 的第一步", "pi 的第二步"]
+
+    oc = by_window["opencode"]
+    assert oc["open"] == 1
+    # 「做了一部分」的原因必须带出来：面板上这一行比一个绿勾有用。
+    assert oc["items"][0]["reason"] == "本机只有 4 核，条件不允许"
+
+
+def test_books_do_not_mix_groups_that_share_a_project(tmp_path):
+    """两个群同属一个项目：账本按群隔离，A 区的清单不能出现在 B 区。"""
+    svc, db = _service(tmp_path)
+    second = "g-ledger-2"
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO groups(group_id, project_id, name, status, created_at)"
+            " VALUES (?, ?, 'ledger test 2', 'active', '2026-11-28T00:00:00Z')",
+            (second, PROJECT),
+        )
+        conn.commit()
+    svc.add(group_id=GROUP, harness_id="pi", title="A 区的事")
+    svc.add(group_id=second, harness_id="pi", title="B 区的事")
+
+    first_books = svc.books(group_id=GROUP)
+    assert [item["title"] for item in first_books[0]["items"]] == ["A 区的事"]
+    assert [book["harness_id"] for book in svc.books(group_id=second)] == ["pi"]
+    assert [item["title"] for item in svc.books(group_id=second)[0]["items"]] == ["B 区的事"]
+
+
+def test_only_a_human_token_can_read_all_books(tmp_path, monkeypatch):
+    """窗口读全群账本 = 隔离当场失效，所以这一面只放行人的令牌。"""
+    client, database = make_client(tmp_path)
+    # 建项目/群这一步先做：切到 enforce 之后它就要人的令牌了，而这里要验的是
+    # ledger/books 这一条，不是建项目的鉴权。
+    bootstrap(client)
+    monkeypatch.setattr(settings, "auth_mode", "enforce")
+    human = TokenService(database).issue(subject_type="human", subject_id="alice")
+    # 窗口令牌只发给登记过的窗口（TokenService 自己就挡着），先登记一个。
+    HarnessRegistry(database).register(
+        HarnessRegistration(
+            harness_id="pi",
+            name="pi",
+            provider="test",
+            adapter="pi",
+            adapter_version="1",
+            capabilities=("implementation",),
+            registration_version="r1",
+        )
+    )
+    harness = TokenService(database).issue(subject_type="harness", subject_id="pi")
+
+    response = client.get(
+        "/api/v1/ledger/books",
+        params={"group_id": "G-1"},
+        headers={"Authorization": f"Bearer {human}"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["books"] == []
+
+    response = client.get(
+        "/api/v1/ledger/books",
+        params={"group_id": "G-1"},
+        headers={"Authorization": f"Bearer {harness}"},
+    )
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == "auth.permission_denied"
