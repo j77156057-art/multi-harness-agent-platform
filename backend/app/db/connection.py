@@ -27,13 +27,19 @@ _LOCK_POLL_S = 0.02
 
 #: ``BEGIN IMMEDIATE`` 的一次性竞态。
 #:
-#: 两个连接**同时第一次**碰一个 WAL 数据库时，其中一个会在 ``-shm`` 初始化
-#: 窗口里拿到 ``SQLITE_READONLY``（错误码 8）。Windows 上实测约四分之一的概率
+#: 两个连接**同时第一次**碰一个 WAL 数据库时，其中一个会在 ``-shm`` 初始化窗口
+#: 里拿到 ``SQLITE_READONLY``（错误码 8）。Windows 上实测约四分之一的概率
 #: （2026-11-28：60 轮 13 次；claim 并发测试连跑时偶尔红，单跑永远绿）。
 #: 重新开一个连接再 BEGIN 就能过 —— 坏掉的是那一个连接的 shm 视图，不是数据库。
+#:
+#: 窗口长度不是固定的：``close()`` 会 checkpoint 并删除 WAL/shm，刚发生大批写时
+#: 这次 checkpoint 更重，窗口能到几百毫秒。2026-11-29 实测过一组 100 轮密集开关
+#: 里 26 次失败（全部 READONLY / READONLY_RECOVERY），170ms 的预算不够；
+#: 现在的 4 档退避合计约 1.4s，覆盖那个量级。
+#:
 #: 重试用尽仍失败就抛原错误：真的只读盘不该被"重试"掩盖成偶发。
-_BEGIN_ATTEMPTS = 4
-_BEGIN_BACKOFF_S = (0.02, 0.05, 0.1)
+_BEGIN_ATTEMPTS = 5
+_BEGIN_BACKOFF_S = (0.05, 0.15, 0.4, 0.8)
 
 #: 值得重试的 SQLite 主错误码：只读 / 忙 / 被锁，以及 IOERR 的 SHM 扩展族。
 #: IOERR 只认 SHM 那几个（打开、尺寸、加锁、映射）—— 磁盘坏了也重试，只会把
@@ -121,7 +127,26 @@ class Database:
         #: 只统计本实例：后端只有一个（``app.state.database``），worker 各自持有
         #: 自己的实例，它们的重试不在这个数字里。
         self.begin_retries = 0
+        #: 按 SQLite 错误名分桶（``SQLITE_READONLY`` / ``SQLITE_READONLY_RECOVERY``
+        #: / ``SQLITE_BUSY`` …）。总数看不出"撞的是打开窗口还是 WAL 恢复"，分桶能。
+        self.begin_retry_codes: dict[str, int] = {}
         self._retry_lock = threading.Lock()
+
+    def retry_snapshot(self) -> tuple[int, dict[str, int]]:
+        """读计数的一致快照（总数 + 分桶），供 ``/health`` 用。
+
+        在锁内拷贝：调用方拿到的是副本，不会在读的同时被另一个线程改到一半。
+        """
+        with self._retry_lock:
+            return self.begin_retries, dict(self.begin_retry_codes)
+
+    def _note_retry(self, exc: sqlite3.OperationalError) -> None:
+        name = getattr(exc, "sqlite_errorname", None) or (
+            f"CODE_{getattr(exc, 'sqlite_errorcode', 'unknown')}"
+        )
+        with self._retry_lock:
+            self.begin_retries += 1
+            self.begin_retry_codes[name] = self.begin_retry_codes.get(name, 0) + 1
 
     def _open_connection(self) -> sqlite3.Connection:
         """Open and configure one connection (no transaction, no WAL change).
@@ -234,8 +259,7 @@ class Database:
                 attempts += 1
                 if attempts >= _BEGIN_ATTEMPTS or not _retryable_begin_error(exc):
                     raise
-                with self._retry_lock:
-                    self.begin_retries += 1
+                self._note_retry(exc)
                 time.sleep(_BEGIN_BACKOFF_S[min(attempts, len(_BEGIN_BACKOFF_S)) - 1])
         try:
             yield conn

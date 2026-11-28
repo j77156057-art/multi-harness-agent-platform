@@ -14,6 +14,7 @@ import sqlite3
 
 import pytest
 
+import app.db.connection as connection_module
 from app.db.connection import Database, _retryable_begin_error
 
 
@@ -70,6 +71,8 @@ def _flaky_open(monkeypatch, *, readonly_times: int):
         return conn
 
     monkeypatch.setattr(Database, "_open_connection", open_connection)
+    # 真退避合计 1.4s：测试里不需要等，换成 0 只验次数与计数。
+    monkeypatch.setattr(connection_module, "_BEGIN_BACKOFF_S", (0, 0, 0, 0))
     return state
 
 
@@ -98,9 +101,10 @@ def test_retries_are_bounded_and_the_original_error_surfaces(tmp_path, monkeypat
         conn.execute("SELECT 1")
 
     assert "readonly" in str(excinfo.value)
-    assert state["opened"] == 4, "重试用尽就停（_BEGIN_ATTEMPTS），不无限等"
-    # 4 次尝试 = 1 次原始 + 3 次重开；计数记的是「重开」那三次。
-    assert db.begin_retries == 3
+    assert state["opened"] == 5, "重试用尽就停（_BEGIN_ATTEMPTS），不无限等"
+    # 5 次尝试 = 1 次原始 + 4 次重开；计数记的是「重开」那四次。
+    assert db.begin_retries == 4
+    assert db.begin_retry_codes == {"SQLITE_READONLY": 4}
 
 
 def test_the_retry_counter_counts_every_retry(tmp_path, monkeypatch):
@@ -114,6 +118,7 @@ def test_the_retry_counter_counts_every_retry(tmp_path, monkeypatch):
     with db.transaction() as conn:
         conn.execute("SELECT 1")
     assert db.begin_retries == 2
+    assert sum(db.begin_retry_codes.values()) == db.begin_retries
 
 
 def test_health_payload_surfaces_the_counter(tmp_path):
@@ -127,7 +132,31 @@ def test_health_payload_surfaces_the_counter(tmp_path):
     assert payload["status"] == "ok"
     assert payload["version"] == "test-1"
     assert payload["begin_retries"] == 0
+    assert payload["begin_retry_codes"] == {}
     assert "begin_retries" not in payload["config"]
 
     db.begin_retries = 7
-    assert health_payload(db, version="test-1")["begin_retries"] == 7
+    db.begin_retry_codes = {"SQLITE_READONLY": 5, "SQLITE_READONLY_RECOVERY": 2}
+    fresh = health_payload(db, version="test-1")
+    assert fresh["begin_retries"] == 7
+    assert fresh["begin_retry_codes"] == {
+        "SQLITE_READONLY": 5,
+        "SQLITE_READONLY_RECOVERY": 2,
+    }
+
+
+def test_retries_are_bucketed_by_sqlite_error_name(tmp_path, monkeypatch):
+    """总数看不出撞的是打开窗口还是 WAL 恢复；分桶能。"""
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+
+    _flaky_open(monkeypatch, readonly_times=3)
+    with db.transaction() as conn:
+        conn.execute("SELECT 1")
+
+    assert db.begin_retries == 3
+    assert db.begin_retry_codes == {"SQLITE_READONLY": 3}
+    # 快照是副本：调用方改它不会影响内部记账。
+    total, codes = db.retry_snapshot()
+    codes["SQLITE_READONLY"] = 999
+    assert total == 3 and db.begin_retry_codes == {"SQLITE_READONLY": 3}

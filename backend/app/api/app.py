@@ -74,15 +74,21 @@ def health_payload(database: Database, *, version: str) -> dict[str, Any]:
     次数（见 ``Database``）。它是读数不是错误数：每次自增都说明那一次已经被兜住
     了。一直为 0 是常态；持续增长说明这台机器的 WAL 首开很吵，值得看一眼。
 
-    放在顶层而不是 ``config`` 里：这是运行时读数，不是配置。只统计后端这个
+    ``begin_retry_codes`` 是同一批重试按 SQLite 错误名的分桶。总数看不出撞的是
+    「打开撞关闭」还是「WAL 恢复」，分桶能：``SQLITE_READONLY_RECOVERY`` 意味着
+    后者 —— 那是要单独看待的一类。
+
+    两个都放在顶层而不是 ``config`` 里：这是运行时读数，不是配置。只统计后端这个
     实例 —— worker 进程各自持有自己的 ``Database``，它们的计数不在这里。
     """
+    retries, codes = database.retry_snapshot()
     return {
         "status": "ok",
         "service": "agent-platform-mvp",
         "version": version,
         "config": settings.summary(),
-        "begin_retries": database.begin_retries,
+        "begin_retries": retries,
+        "begin_retry_codes": codes,
     }
 
 
