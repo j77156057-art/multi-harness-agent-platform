@@ -1,0 +1,101 @@
+"""``BEGIN IMMEDIATE`` 的重试：并发首开 WAL 时的那一次 SQLITE_READONLY。
+
+要钉住的东西：
+
+* 只重试**一次性竞态**那一小类错误码（READONLY / BUSY / LOCKED / IOERR 的 SHM
+  族）—— 真只读的盘、坏掉的库不能被"重试"掩盖成偶发；
+* 重开连接就能过：坏的是**那个连接**的 shm 视图，不是数据；
+* 重试用尽仍把原错误抛出去，不无限等。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from app.db.connection import Database, _retryable_begin_error
+
+
+def _operational_error(code: int) -> sqlite3.OperationalError:
+    exc = sqlite3.OperationalError("simulated")
+    exc.sqlite_errorcode = code
+    exc.sqlite_errorname = f"CODE_{code}"
+    return exc
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        8,  # SQLITE_READONLY —— 并发首开 WAL 时实测到的那一个
+        5,  # SQLITE_BUSY
+        6,  # SQLITE_LOCKED
+        (18 << 8) | 10,  # SQLITE_IOERR_SHMOPEN
+        (21 << 8) | 10,  # SQLITE_IOERR_SHMMAP
+    ],
+)
+def test_transient_codes_are_retryable(code):
+    assert _retryable_begin_error(_operational_error(code))
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        10,  # SQLITE_IOERR（不是 SHM 那一族：磁盘问题不该重试）
+        11,  # SQLITE_CORRUPT
+        26,  # SQLITE_NOTADB
+        19,  # SQLITE_CONSTRAINT
+    ],
+)
+def test_real_failures_are_not_retried(code):
+    assert not _retryable_begin_error(_operational_error(code))
+
+
+def _flaky_open(monkeypatch, *, readonly_times: int):
+    """前 ``readonly_times`` 次打开连接返回**只读连接**，之后返回正常连接。
+
+    只读用 ``PRAGMA query_only=ON`` 造，不是 ``mode=ro`` URI：后者在 Windows
+    的路径写法下会被 SQLite 当成另一个文件名，BEGIN 照样能过（实测），造不出
+    那个错误。``query_only`` 下的 ``BEGIN IMMEDIATE`` 正好是错误码 8 + 那句
+    "attempt to write a readonly database"，与真机上抓到的一致。
+    """
+    original = Database._open_connection
+    state = {"opened": 0}
+
+    def open_connection(self):
+        state["opened"] += 1
+        conn = original(self)
+        if state["opened"] <= readonly_times:
+            conn.execute("PRAGMA query_only=ON")
+        return conn
+
+    monkeypatch.setattr(Database, "_open_connection", open_connection)
+    return state
+
+
+def test_a_transient_readonly_connection_is_replaced_and_the_write_lands(tmp_path, monkeypatch):
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    state = _flaky_open(monkeypatch, readonly_times=1)
+
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO projects(project_id, name, status, created_at)"
+            " VALUES ('P-1', 'retry', 'active', '2026-11-28T00:00:00Z')"
+        )
+
+    assert state["opened"] == 2, "第一次是只读连接，重试时应重新开一个"
+    rows = db.read("SELECT project_id FROM projects")
+    assert [row["project_id"] for row in rows] == ["P-1"]
+
+
+def test_retries_are_bounded_and_the_original_error_surfaces(tmp_path, monkeypatch):
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    state = _flaky_open(monkeypatch, readonly_times=99)
+
+    with pytest.raises(sqlite3.OperationalError) as excinfo, db.transaction() as conn:
+        conn.execute("SELECT 1")
+
+    assert "readonly" in str(excinfo.value)
+    assert state["opened"] == 4, "重试用尽就停（_BEGIN_ATTEMPTS），不无限等"

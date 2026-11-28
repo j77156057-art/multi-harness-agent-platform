@@ -24,6 +24,36 @@ from app.db.migrations import apply_migrations
 _LOCK_TIMEOUT_S = 10.0
 _LOCK_POLL_S = 0.02
 
+#: ``BEGIN IMMEDIATE`` 的一次性竞态。
+#:
+#: 两个连接**同时第一次**碰一个 WAL 数据库时，其中一个会在 ``-shm`` 初始化
+#: 窗口里拿到 ``SQLITE_READONLY``（错误码 8）。Windows 上实测约四分之一的概率
+#: （2026-11-28：60 轮 13 次；claim 并发测试连跑时偶尔红，单跑永远绿）。
+#: 重新开一个连接再 BEGIN 就能过 —— 坏掉的是那一个连接的 shm 视图，不是数据库。
+#: 重试用尽仍失败就抛原错误：真的只读盘不该被"重试"掩盖成偶发。
+_BEGIN_ATTEMPTS = 4
+_BEGIN_BACKOFF_S = (0.02, 0.05, 0.1)
+
+#: 值得重试的 SQLite 主错误码：只读 / 忙 / 被锁，以及 IOERR 的 SHM 扩展族。
+#: IOERR 只认 SHM 那几个（打开、尺寸、加锁、映射）—— 磁盘坏了也重试，只会把
+#: 一个真问题拖成三个真问题。
+_READONLY = 8
+_BUSY = 5
+_LOCKED = 6
+_IOERR = 10
+_IOERR_SHM_EXTENDED = frozenset({18, 19, 20, 21})
+
+
+def _retryable_begin_error(exc: sqlite3.OperationalError) -> bool:
+    """``BEGIN`` 失败是不是「重开一次就好」的那一类。"""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is None:  # 老 Python 没有这个属性：不猜，按不可重试处理
+        return False
+    primary = code & 0xFF
+    if primary in (_READONLY, _BUSY, _LOCKED):
+        return True
+    return primary == _IOERR and (code >> 8) in _IOERR_SHM_EXTENDED
+
 
 def _lock_file(handle, *, timeout_s: float = _LOCK_TIMEOUT_S, poll_s: float = _LOCK_POLL_S) -> None:
     """对文件句柄加跨进程排他锁，带有限超时重试。
@@ -82,6 +112,21 @@ class Database:
             settings.sqlite_busy_timeout_ms if busy_timeout_ms is None else busy_timeout_ms
         )
 
+    def _open_connection(self) -> sqlite3.Connection:
+        """Open and configure one connection (no transaction, no WAL change).
+
+        ``connect`` 与 ``transaction`` 共用这一份配置：两边各写一遍 PRAGMA，
+        迟早会有一边少写一条（``foreign_keys`` 掉了不会报错，只会在某天悄悄
+        不约束外键）。
+        """
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=self.busy_timeout_ms / 1000)
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
         """Open a configured connection without starting a transaction.
@@ -92,13 +137,8 @@ class Database:
         直接拒绝并抛 ``database is locked``。该PRAGMA 由 :meth:`ensure_wal`
         在初始化路径上只执行一次。
         """
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.path, timeout=self.busy_timeout_ms / 1000)
-        conn.row_factory = sqlite3.Row
+        conn = self._open_connection()
         try:
-            conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA synchronous=NORMAL")
             yield conn
         finally:
             conn.close()
@@ -167,16 +207,32 @@ class Database:
 
         ``BEGIN IMMEDIATE`` is the safe default for scheduler writes: it
         serializes competing writers before they inspect mutable state.
+
+        ``BEGIN`` 本身会做有限重试（见 ``_BEGIN_ATTEMPTS``）：并发首开 WAL 时
+        偶发的 ``SQLITE_READONLY`` 是**这个连接的 shm 视图**坏了，不是数据坏了，
+        重开一个连接就能过。重试只覆盖这一小类错误码；真只读的盘仍然照抛。
         """
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+        attempts = 0
+        while True:
+            conn = self._open_connection()
             try:
-                yield conn
-            except BaseException:
-                conn.rollback()
-                raise
-            else:
-                conn.commit()
+                conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                break
+            except sqlite3.OperationalError as exc:
+                conn.close()
+                attempts += 1
+                if attempts >= _BEGIN_ATTEMPTS or not _retryable_begin_error(exc):
+                    raise
+                time.sleep(_BEGIN_BACKOFF_S[min(attempts, len(_BEGIN_BACKOFF_S)) - 1])
+        try:
+            yield conn
+        except BaseException:
+            conn.rollback()
+            raise
+        else:
+            conn.commit()
+        finally:
+            conn.close()
 
     def read(self, sql: str, parameters: tuple[object, ...] = ()) -> list[sqlite3.Row]:
         """Run a read-only query and return rows as mapping-like objects."""
