@@ -19,9 +19,7 @@ import pytest
 from app.db.connection import Database
 from app.db.migrations import apply_migrations
 
-_COLUMNS = (
-    "workspace_id, task_id, attempt_id, branch, path, status, created_at"
-)
+_COLUMNS = "workspace_id, task_id, attempt_id, branch, path, status, created_at"
 
 
 def _fresh_db(tmp_path: Path) -> sqlite3.Connection:

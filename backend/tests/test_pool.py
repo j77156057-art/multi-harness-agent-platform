@@ -641,11 +641,7 @@ def test_a_chat_stream_lands_its_text_in_the_completed_response():
         ]
     )
     events = list(chat_stream_to_responses_stream(lines, model="m"))
-    payloads = [
-        json.loads(event.split("data: ", 1)[1])
-        for event in events
-        if "data: " in event
-    ]
+    payloads = [json.loads(event.split("data: ", 1)[1]) for event in events if "data: " in event]
     completed = [item for item in payloads if item["type"] == "response.completed"][-1]
     message = completed["response"]["output"][0]
     assert message["type"] == "message"
@@ -670,11 +666,7 @@ def test_a_chat_stream_with_tool_calls_becomes_function_call_items():
         ]
     )
     events = list(chat_stream_to_responses_stream(lines, model="m"))
-    payloads = [
-        json.loads(event.split("data: ", 1)[1])
-        for event in events
-        if "data: " in event
-    ]
+    payloads = [json.loads(event.split("data: ", 1)[1]) for event in events if "data: " in event]
     completed = [item for item in payloads if item["type"] == "response.completed"][-1]
     output = completed["response"]["output"]
     message = next(item for item in output if item["type"] == "message")
@@ -707,8 +699,18 @@ def test_a_responses_request_is_downgraded_to_chat_with_its_tools():
                     "role": "user",
                     "content": [{"type": "input_text", "text": "read a.txt"}],
                 },
-                {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": '{"cmd":"ls"}'},
-                {"type": "function_call", "call_id": "c2", "name": "shell", "arguments": '{"cmd":"cat a.txt"}'},
+                {
+                    "type": "function_call",
+                    "call_id": "c1",
+                    "name": "shell",
+                    "arguments": '{"cmd":"ls"}',
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "c2",
+                    "name": "shell",
+                    "arguments": '{"cmd":"cat a.txt"}',
+                },
                 {"type": "function_call_output", "call_id": "c1", "output": "a.txt"},
             ],
             "tools": [

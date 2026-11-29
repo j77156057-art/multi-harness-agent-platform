@@ -37,7 +37,6 @@ from app.admin.service import (
     task_category_for_spec,
 )
 from app.allocation.service import AllocationService
-from app.ledger.service import LedgerError, MemoryBookService
 from app.api import schemas
 from app.api.auth_deps import (
     Principal,
@@ -63,6 +62,7 @@ from app.git.publish import PublishProxy
 from app.git.repo import CanonicalRepo
 from app.human.service import HumanOpsService
 from app.lease.service import renew_lease
+from app.ledger.service import LedgerError, MemoryBookService
 from app.merge.worker import MergeWorker
 from app.plan.consistency import ScopeViolation, goal_scope_violations, goal_scope_warnings
 from app.review_doc import build_document
@@ -1941,7 +1941,9 @@ def human_merge(
         (str(attempt_id),),
     )
     if not workspace:
-        raise ApiError("merge.no_branch", 409, f"no workspace ever recorded a branch for {attempt_id}")
+        raise ApiError(
+            "merge.no_branch", 409, f"no workspace ever recorded a branch for {attempt_id}"
+        )
     branch = str(workspace[0]["branch"])
 
     repo = getattr(request.app.state, "canonical_repo", None) or CanonicalRepo.from_settings()
@@ -4027,7 +4029,8 @@ def read_ledger_books(
 
 
 @ledger.post("/items")
-def add_ledger_item(    body: schemas.LedgerItemAdd,
+def add_ledger_item(
+    body: schemas.LedgerItemAdd,
     database: DatabaseDep,
     principal: _guard("ledger:write"),
 ) -> dict[str, Any]:

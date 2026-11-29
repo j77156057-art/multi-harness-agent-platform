@@ -21,7 +21,9 @@ from app.state.machine import TransitionTable, default_transition_table
 _TABLE: TransitionTable = default_transition_table()
 
 
-def _sync_ledger(conn: sqlite3.Connection, *, task_id: str, status: TaskStatus, reason: str | None) -> None:
+def _sync_ledger(
+    conn: sqlite3.Connection, *, task_id: str, status: TaskStatus, reason: str | None
+) -> None:
     """任务状态变了，把平台记的那条粗账跟着改。
 
     为什么挂在**这里**而不是各业务方法里：这是任务状态的唯一收口（claim、

@@ -205,9 +205,7 @@ class MergeWorker:
                 merge_commit=merge_commit,
             )
             self._record_intent("merge", task_id=task_id, idempotency_key=f"merge:{merge_commit}")
-            self.repo.update_ref(
-                self.repo.integration_ref, merge_commit, expected_old=integration
-            )
+            self.repo.update_ref(self.repo.integration_ref, merge_commit, expected_old=integration)
             self._set_integration_commit(task_id, merge_commit)
             post_merge = self._run_integration_check(overlay, merge_commit)
 

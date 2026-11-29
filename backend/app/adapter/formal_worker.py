@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from app.adapter import cli_output, presence
-from app.ledger.service import MemoryBookService
 from app.adapter.harnesses.claude_code import ClaudeCodeAdapter
 from app.adapter.harnesses.cli import (
     CliFailed,
@@ -44,6 +43,7 @@ from app.config import settings
 from app.db.connection import Database
 from app.git.repo import CanonicalRepo, run_git
 from app.git.worktree import WorktreeCapacityExceeded, WorktreeManager
+from app.ledger.service import MemoryBookService
 from app.net import http_client
 from app.review_kinds import REVIEW_FINDING_HEADINGS, REVIEW_FINDING_KINDS, group_findings
 from app.tasks.service import SchedulerService
@@ -1505,9 +1505,7 @@ def run_one(
     # 解决的是"会话一长就忘"。模型自己的上下文会被压缩，而平台这边记的是全的；
     # 每一轮都把未收尾的条目（连同各档计数）塞回去，它就不必靠上一轮有没有
     # 记得调用登记工具。清单为空时 `prompt_block` 返回空串，任务单一个字不变。
-    ledger_block = MemoryBookService(database).prompt_block(
-        group_id=group, harness_id=harness_id
-    )
+    ledger_block = MemoryBookService(database).prompt_block(group_id=group, harness_id=harness_id)
     if ledger_block:
         goal = goal + "\n\n" + ledger_block
     evidence.mkdir(parents=True, exist_ok=True)

@@ -382,9 +382,7 @@ class MemoryBookService:
                 " VALUES (?, ?, ?, 'create', NULL, ?, ?, ?, ?)",
                 (_new_id("me"), book_id, item_id, status, reason, actor or source, now),
             )
-            conn.execute(
-                "UPDATE memory_books SET updated_at = ? WHERE book_id = ?", (now, book_id)
-            )
+            conn.execute("UPDATE memory_books SET updated_at = ? WHERE book_id = ?", (now, book_id))
             return {
                 "item_id": item_id,
                 "book_id": book_id,

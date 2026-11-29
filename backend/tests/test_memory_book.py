@@ -83,9 +83,7 @@ def test_a_window_cannot_touch_another_windows_item(tmp_path):
     mine = svc.add(group_id=GROUP, harness_id="pi", title="我的")
     # opencode 拿着 pi 的 item_id 来改：答复与"不存在"一致，不泄露这条的存在。
     with pytest.raises(LedgerError) as excinfo:
-        svc.update(
-            group_id=GROUP, harness_id="opencode", item_id=mine["item_id"], status="done"
-        )
+        svc.update(group_id=GROUP, harness_id="opencode", item_id=mine["item_id"], status="done")
     assert "unknown item" in str(excinfo.value)
 
 
@@ -116,17 +114,13 @@ def test_status_change_leaves_a_history_row_and_clears_stale_reason(tmp_path):
     item = svc.add(
         group_id=GROUP, harness_id="pi", title="导出文件", status="partial", reason="缺字段"
     )
-    svc.update(
-        group_id=GROUP, harness_id="pi", item_id=item["item_id"], status="done"
-    )
+    svc.update(group_id=GROUP, harness_id="pi", item_id=item["item_id"], status="done")
     current = svc.items(group_id=GROUP, harness_id="pi")[0]
     assert current["status"] == "done"
     # 从 partial 改成 done，旧理由不能留着（否则变成"已完成，原因是缺字段"）
     assert current["reason"] is None
 
-    events = db.read(
-        "SELECT kind, from_status, to_status FROM memory_book_events ORDER BY rowid"
-    )
+    events = db.read("SELECT kind, from_status, to_status FROM memory_book_events ORDER BY rowid")
     assert [(e["kind"], e["from_status"], e["to_status"]) for e in events] == [
         ("create", None, "partial"),
         ("status", "partial", "done"),
@@ -138,9 +132,7 @@ def test_summary_counts_every_status(tmp_path):
     svc.add(group_id=GROUP, harness_id="pi", title="a")
     svc.add(group_id=GROUP, harness_id="pi", title="b", status="doing")
     svc.add(group_id=GROUP, harness_id="pi", title="c", status="done")
-    svc.add(
-        group_id=GROUP, harness_id="pi", title="d", status="partial", reason="条件不允许"
-    )
+    svc.add(group_id=GROUP, harness_id="pi", title="d", status="partial", reason="条件不允许")
     svc.add(group_id=GROUP, harness_id="pi", title="e", status="dropped", reason="改方案")
 
     summary = svc.summary(group_id=GROUP, harness_id="pi")
@@ -343,9 +335,7 @@ def _claimed_task(tmp_path, *, task_status: str = "in_progress"):
     seed_project(db)
     seed_task(db, status=task_status)
     with db.transaction() as conn:
-        record_task_claim(
-            conn, group_id="G-1", harness_id="pi", task_id="T-1", title="写对照说明"
-        )
+        record_task_claim(conn, group_id="G-1", harness_id="pi", task_id="T-1", title="写对照说明")
     return db
 
 
@@ -419,18 +409,12 @@ def test_human_cancel_reason_replaces_the_generic_template(tmp_path):
 
     with db.transaction() as conn:
         sync_task_items(conn, task_id="T-1", task_status="cancelled", reason="需求变了")
-    assert (
-        db.read("SELECT reason FROM memory_book_items")[0]["reason"]
-        == "任务被取消：需求变了"
-    )
+    assert db.read("SELECT reason FROM memory_book_items")[0]["reason"] == "任务被取消：需求变了"
 
     # 已经写成具体理由之后，再调一次不会把它改回模板。
     with db.transaction() as conn:
         sync_task_items(conn, task_id="T-1", task_status="cancelled", reason="human_cancel")
-    assert (
-        db.read("SELECT reason FROM memory_book_items")[0]["reason"]
-        == "任务被取消：需求变了"
-    )
+    assert db.read("SELECT reason FROM memory_book_items")[0]["reason"] == "任务被取消：需求变了"
 
 
 def test_claim_item_title_comes_from_the_plan_snapshot(tmp_path):

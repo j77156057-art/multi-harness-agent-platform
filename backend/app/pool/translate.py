@@ -938,7 +938,11 @@ def chat_stream_to_responses_stream(lines: Iterator[str], *, model: str) -> Iter
         )
         output_index = next_output_index
         next_output_index += 1
-        yield event("response.output_item.added", output_index=output_index, item={**item, "status": "in_progress"})
+        yield event(
+            "response.output_item.added",
+            output_index=output_index,
+            item={**item, "status": "in_progress"},
+        )
         if state["arguments"]:
             yield event(
                 "response.function_call_arguments.delta",

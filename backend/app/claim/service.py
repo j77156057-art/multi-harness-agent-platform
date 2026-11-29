@@ -928,9 +928,7 @@ class ClaimService:
                 group_id=str(task["group_id"]),
                 harness_id=request.harness_id,
                 task_id=task_id,
-                snapshot_id=(
-                    str(task["plan_snapshot_id"]) if task["plan_snapshot_id"] else None
-                ),
+                snapshot_id=(str(task["plan_snapshot_id"]) if task["plan_snapshot_id"] else None),
             )
         except Exception as exc:  # noqa: BLE001 - 账本不是派活的前置条件
             print(f"[ledger] 记录 {task_id} 的开工条目失败：{exc}", file=sys.stderr)
@@ -1207,9 +1205,7 @@ class ClaimService:
                     group_id=str(row["group_id"]),
                     harness_id=requester,
                     task_id=task_id,
-                    snapshot_id=(
-                        str(row["plan_snapshot_id"]) if row["plan_snapshot_id"] else None
-                    ),
+                    snapshot_id=(str(row["plan_snapshot_id"]) if row["plan_snapshot_id"] else None),
                 )
         except Exception as exc:  # noqa: BLE001 - 账本不是派活的前置条件
             print(f"[ledger] 记录 {task_id} 的开工条目失败（排队恢复）：{exc}", file=sys.stderr)

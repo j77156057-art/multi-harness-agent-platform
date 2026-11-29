@@ -40,8 +40,14 @@ def _commit(repo: CanonicalRepo, name: str) -> str:
         (work / f"{name}.txt").write_text(name, encoding="utf-8")
         run_git("add", f"{name}.txt", cwd=work)
         run_git(
-            "-c", "user.name=t", "-c", "user.email=t@example.com",
-            "commit", "-m", f"add {name}", cwd=work,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-m",
+            f"add {name}",
+            cwd=work,
         )
         commit = run_git("rev-parse", "HEAD", cwd=work).stdout.strip()
         repo.import_objects(work, commit)
@@ -133,9 +139,8 @@ def test_merge_lock_times_out_with_a_readable_error(tmp_path):
     holder.start()
     assert held.wait(timeout=5)
     try:
-        with pytest.raises(GitError) as excinfo:
-            with repo.merge_lock(timeout=0.3):
-                pass
+        with pytest.raises(GitError) as excinfo, repo.merge_lock(timeout=0.3):
+            pass
         assert "lock" in str(excinfo.value).lower()
     finally:
         release.set()
