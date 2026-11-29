@@ -53,13 +53,17 @@ const env = {
   AP_CHECK_SPEC: '0',
   AP_ADMIN_SUBJECTS: '',
 };
-const setup = spawnSync('python', ['-c', setupSource], { cwd: path.join(root, 'backend'), env, encoding: 'utf8' });
+// 和后端/ci-stack 一样认 PYTHON：开发机上系统 python 未必装了 fastapi，
+// 这里一旦写死 'python'，脚本会在「后端未就绪」上失败，而 CI 的系统 python
+// 恰好是装了依赖的那个 —— 同一份代码两种结果。
+const python = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+const setup = spawnSync(python, ['-c', setupSource], { cwd: path.join(root, 'backend'), env, encoding: 'utf8' });
 if (setup.status !== 0) throw new Error(`SQLite 初始化失败：${setup.stderr || setup.stdout}`);
 const credentials = JSON.parse(setup.stdout.trim().split(/\r?\n/).at(-1));
 const memberTokenFile = path.join(temp, 'member-one.key');
 fs.writeFileSync(memberTokenFile, credentials['member-one']);
 
-const backend = spawn('python', ['-m', 'app.main'], {
+const backend = spawn(python, ['-m', 'app.main'], {
   cwd: path.join(root, 'backend'), env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
 });
 let backendErrors = '';
