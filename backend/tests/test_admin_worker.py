@@ -2546,3 +2546,27 @@ def test_a_path_whose_case_matches_the_file_on_disk_is_committed(tmp_path, monke
     assert run_git("cat-file", "-e", "HEAD:New.txt", cwd=repo, check=False).returncode == 0
     assert "注意大小写" not in said, "写对了不许报大小写"
     assert "提交完成" in said
+
+
+def test_a_missing_path_gets_the_case_hint_on_the_add_failure_branch(tmp_path, monkeypatch):
+    """Linux 上「大小写写错」不是静默空操作，而是 ``git add`` 直接失败。
+
+    Windows 是静默空操作（走 add 之后那条分支），Linux 是 pathspec 不匹配（走
+    add 失败那条分支）。同一次手误在两台机器上得到两种解释，是这条通道最容易
+    骗人的地方 —— 所以两条分支必须吐同一句「注意大小写」。这里用「盘上根本
+    没有这个文件」强制走 add 失败分支（两个平台都会失败）。
+    """
+    monkeypatch.setenv("AP_ADMIN_COMMAND_ROOTS", str(tmp_path))
+    repo = _temp_git_repo(tmp_path)
+    before = _commit_count(repo)
+
+    _worker_used, client = _run_admin_command(
+        tmp_path,
+        monkeypatch,
+        _commit_command(repo, [{"message": "路径不存在", "paths": ["missing.txt"]}]),
+    )
+
+    said = _said(client)
+    assert "注意大小写" in said, "add 失败也要点名大小写，不能只抛 git 的原话"
+    assert "missing.txt" in said, "要点名是哪条路径"
+    assert _commit_count(repo) == before, "路径没命中时不许产生提交"

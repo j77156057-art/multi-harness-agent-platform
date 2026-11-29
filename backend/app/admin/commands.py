@@ -509,6 +509,20 @@ def _path_is_known(repo: Path, path: str) -> bool:
     return tree.returncode == 0 and bool(tree.stdout.strip())
 
 
+def _case_mismatch_message(index: int, unknown: Sequence[str]) -> str:
+    """同一句人话，两个平台共用。
+
+    Windows 上大小写写错是**静默空操作**（``git add -- new.txt`` 退出 0，
+    盘上是 ``New.txt``，什么都没 staged）；Linux/macOS 上同一个手误是 git 直接
+    拒绝（``pathspec ... did not match``）。同一次错误在两台机器上得到两种解释，
+    正是这条通道最容易骗人的地方 —— 所以两条分支都吐这一句。
+    """
+    return (
+        f"第 {index} 条 commit 的路径在仓库里找不到（注意大小写）：{'、'.join(unknown)}。"
+        "git add 对大小写不符的路径会静默什么都不做，照盘上的实际名字重发一次。"
+    )
+
+
 def _commit_one(repo: Path, message: str, paths: Sequence[str], index: int) -> CommitResult:
     """Add exactly ``paths`` and commit. No staged change means no empty commit."""
     # Before ``git add``: adding can only touch declared paths, so checking the
@@ -516,6 +530,12 @@ def _commit_one(repo: Path, message: str, paths: Sequence[str], index: int) -> C
     _refuse_foreign_index(repo, paths, index)
     proc = _git(repo, "add", "--", *paths)
     if proc.returncode != 0:
+        # Linux/macOS: 大小写不符的路径在这里就被 git 拒了（pathspec 不匹配）。
+        # 别急着把 git 的原话抛出去 —— 人看到 "did not match any files" 不知道
+        # 是自己大小写写错了。先在已知路径里查一遍，能给同一句话就给同一句话。
+        unknown = [path for path in paths if not _path_is_known(repo, path)]
+        if unknown:
+            raise CommandError(_case_mismatch_message(index, unknown))
         raise CommandError(f"第 {index} 条 commit 的 git add 失败：{proc.stderr.strip()[:300]}")
     if not _index_has_changes(repo, paths):
         # N1 (QA): on Windows a path with the wrong case is a *silent no-op* --
@@ -527,10 +547,7 @@ def _commit_one(repo: Path, message: str, paths: Sequence[str], index: int) -> C
         # moment "nothing staged" and "nothing matched" can be distinguished.
         unknown = [path for path in paths if not _path_is_known(repo, path)]
         if unknown:
-            raise CommandError(
-                f"第 {index} 条 commit 的路径在仓库里找不到（注意大小写）：{'、'.join(unknown)}。"
-                "git add 对大小写不符的路径会静默什么都不做，照盘上的实际名字重发一次。"
-            )
+            raise CommandError(_case_mismatch_message(index, unknown))
         return CommitResult(message=message, paths=list(paths), skipped=True)
 
     proc = _commit_with_message(repo, message)

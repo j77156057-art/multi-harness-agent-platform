@@ -330,7 +330,13 @@ try {
   await page.locator('[data-project-requests-empty]').waitFor({ state: 'visible' });
   assert.equal(await page.locator('[data-project-requests-empty]').innerText(), '暂无项目创建申请。');
   assert.equal(await page.locator('.flat-project-request').count(), 0);
-  assert.match(await page.locator('.flat-project-requests-summary').innerText(), /暂无申请/);
+  // 没有待批的申请时右栏那张卡**不渲染**：以前它常驻一块「暂无申请」的空白，
+  // 现在只在真有东西要批时出现（历史记录在顶部「项目列表」里看）。
+  assert.equal(
+    await page.locator('.flat-project-requests-summary').count(),
+    0,
+    '没有待批申请时不渲染这张卡',
+  );
 
   // 四档 900px 高桌面：页面不横溢出、申请行不重叠、长列表只在内部滚动。
   rows = makeRows();

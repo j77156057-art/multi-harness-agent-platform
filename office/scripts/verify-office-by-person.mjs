@@ -127,7 +127,10 @@ try {
   const busyText = await busy.innerText();
   assert.match(busyText, /忙碌/, '手上有在做的活 → 在忙');
   assert.match(busyText, /进行中 1 条/, '手上几条写清楚了');
-  assert.match(busyText, /已完成 1 条/, '做完了几条写清楚了');
+  // 2026-11-26 起组头只报「还要动作」的档位（进行中 / 待领取 / 已交等审）：
+  // 「已完成 N 条」是**组内**计数，和页头按全项目算的「未完成 X / 完成了 Y」
+  // 并排在同一个屏上是两套数；而且每行自带状态 chip，组头再说一遍是重复。
+  assert.doesNotMatch(busyText, /已完成 1 条/, '已完成的活不在组头重复计数');
   assert.doesNotMatch(busyText, /\bm1\b/, '块里不印 id，只印登记名');
 
   // 2. 没人接过的活归到「还没人接」。
