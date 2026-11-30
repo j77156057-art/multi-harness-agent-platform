@@ -31,7 +31,11 @@ ignore = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
-addopts = "-q --strict-markers --durations=15"
+# -rs：把 skip 的用例与原因打进短汇总。CI 日志里以前只有
+# "1898 passed, 1 skipped"，看不出跳的是哪个、为什么 —— 2026-11-30 为了找那条
+# Linux 上跳过的 cmd.exe shim 用例，只能回代码里 grep skipif。加上它以后，
+# 点开 CI 日志就能直接读到。
+addopts = "-q -rs --strict-markers --durations=15"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
     "slow: 耗时较长的测试",
