@@ -39,6 +39,13 @@ NEEDS_REASON = (STATUS_PARTIAL, STATUS_DROPPED)
 #: 收尾态：这些条目不再进「未完成」摘要，但仍留在清单里。
 CLOSED = (STATUS_DONE, STATUS_DROPPED)
 
+#: 一本账的「已收尾」默认只回最近这么多条。
+#:
+#: 账本是**记忆**，事实一条不删；但读取不能无界。2026-11-30 实测：一本 5000 条的
+#: 账，``items()`` 要 28ms、JSON 1.2MB，而面板只显示未完成的最多 6 条 —— 已收尾的
+#: 那 4800 条纯属白搬。全量留给排查/导出，走显式的 ``full=True`` / ``?full=1``。
+CLOSED_TAIL = 20
+
 #: 注入 prompt 的条目上限。清单可以很长，但塞进任务单的那一段要有边界 ——
 #: 无上限的注入正是这个项目里"26k 任务单变 645k"的老路。
 PROMPT_MAX_ITEMS = 12
@@ -483,30 +490,56 @@ class MemoryBookService:
 
     # ------------------------------------------------------------- 读
 
-    def items(self, *, group_id: str, harness_id: str) -> list[dict[str, Any]]:
+    def items(self, *, group_id: str, harness_id: str, full: bool = False) -> list[dict[str, Any]]:
+        """未完成**全部** + 最近 ``CLOSED_TAIL`` 条已收尾（按 seq 升序）。
+
+        ``full=True`` 才把整本账拉回来。默认有界不是"少给"：面板要看的未收尾
+        一条不少，已收尾的那一截本来就只用来回答"最后做完的几件是什么"。
+        """
         rows = self.database.read(
             "SELECT i.* FROM memory_book_items i"
             " JOIN memory_books b ON b.book_id = i.book_id"
-            " WHERE b.group_id = ? AND b.harness_id = ? ORDER BY i.seq",
-            (group_id, harness_id),
+            " WHERE b.group_id = ? AND b.harness_id = ? AND i.status NOT IN (?, ?)"
+            " ORDER BY i.seq",
+            (group_id, harness_id, *CLOSED),
         )
-        return [dict(row) for row in rows]
+        closed_sql = (
+            "SELECT i.* FROM memory_book_items i"
+            " JOIN memory_books b ON b.book_id = i.book_id"
+            " WHERE b.group_id = ? AND b.harness_id = ? AND i.status IN (?, ?)"
+            " ORDER BY i.seq" + ("" if full else " DESC LIMIT ?")
+        )
+        closed_args: tuple[object, ...] = (group_id, harness_id, *CLOSED)
+        if not full:
+            closed_args += (CLOSED_TAIL,)
+        rows += self.database.read(closed_sql, closed_args)
+        return sorted((dict(row) for row in rows), key=lambda item: int(item["seq"]))
 
     def summary(self, *, group_id: str, harness_id: str) -> dict[str, Any]:
-        items = self.items(group_id=group_id, harness_id=harness_id)
+        """计数走 SQL 聚合，不把行搬回来。
+
+        ``items()`` 有界之后更不能拿它数数：那会把已收尾的老记录算漏。以前这里
+        是 ``len(items())`` —— 一本 5000 条的账，为了五个数字搬 5000 行。
+        """
+        rows = self.database.read(
+            "SELECT i.status AS status, COUNT(*) AS n FROM memory_book_items i"
+            " JOIN memory_books b ON b.book_id = i.book_id"
+            " WHERE b.group_id = ? AND b.harness_id = ? GROUP BY i.status",
+            (group_id, harness_id),
+        )
         counts = {status: 0 for status in STATUSES}
-        for item in items:
-            counts[str(item["status"])] = counts.get(str(item["status"]), 0) + 1
+        for row in rows:
+            counts[str(row["status"])] = int(row["n"])
+        total = sum(counts.values())
         return {
             "group_id": group_id,
             "harness_id": harness_id,
-            "total": len(items),
+            "total": total,
             "counts": counts,
-            "open": len([i for i in items if str(i["status"]) not in CLOSED]),
-            "items": items,
+            "open": total - counts[STATUS_DONE] - counts[STATUS_DROPPED],
         }
 
-    def books(self, *, group_id: str) -> list[dict[str, Any]]:
+    def books(self, *, group_id: str, full: bool = False) -> list[dict[str, Any]]:
         """本群**所有**窗口的账本 —— 只给人看的那一面。
 
         为什么要有这么一条：右栏如果按窗口逐个问，先得枚举"谁有账本"，就会对
@@ -515,37 +548,51 @@ class MemoryBookService:
 
         harness 用不到这一面：它只能读自己那本（`items` / `summary`），否则
         一个窗口就能看见整个项目的清单 —— 隔离当场失效。调用方（路由）负责挡。
+
+        条目与 ``items`` 同口径：未收尾全部 + 最近 ``CLOSED_TAIL`` 条已收尾，
+        ``full=True`` 才整本。但 ``counts`` / ``total`` 始终是全量 —— 界面上
+        「已完成 12」不能因为只回 20 条就变成「已完成 20」。``truncated`` 告诉
+        调用方已收尾那一截是不是被截了。
         """
-        rows = self.database.read(
-            "SELECT b.book_id, b.harness_id, b.updated_at AS book_updated_at,"
-            " i.item_id, i.seq, i.title, i.status, i.reason, i.task_id, i.source,"
-            " i.created_at, i.updated_at"
-            " FROM memory_books b"
-            " LEFT JOIN memory_book_items i ON i.book_id = b.book_id"
-            " WHERE b.group_id = ?"
-            " ORDER BY b.harness_id, i.seq",
+        book_rows = self.database.read(
+            "SELECT book_id, harness_id, updated_at FROM memory_books"
+            " WHERE group_id = ? ORDER BY harness_id",
             (group_id,),
         )
-        # 一本账一条记录：按 book_id 归堆。`LEFT JOIN` 保证刚建、还没登记条目的
-        # 账本也在结果里（空账本由界面决定要不要摆，接口不替它筛）。
-        books: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            book_id = str(row["book_id"])
-            book = books.get(book_id)
-            if book is None:
-                book = {
-                    "book_id": book_id,
-                    "harness_id": str(row["harness_id"]),
-                    "updated_at": str(row["book_updated_at"]),
-                    "total": 0,
-                    "counts": {status: 0 for status in STATUSES},
-                    "open": 0,
-                    "items": [],
-                }
-                books[book_id] = book
-            if row["item_id"] is None:
-                continue
-            item = {
+        if not book_rows:
+            return []
+        count_rows = self.database.read(
+            "SELECT b.book_id AS book_id, i.status AS status, COUNT(*) AS n"
+            " FROM memory_books b JOIN memory_book_items i ON i.book_id = b.book_id"
+            " WHERE b.group_id = ? GROUP BY b.book_id, i.status",
+            (group_id,),
+        )
+        open_rows = self.database.read(
+            "SELECT i.* FROM memory_book_items i"
+            " JOIN memory_books b ON b.book_id = i.book_id"
+            " WHERE b.group_id = ? AND i.status NOT IN (?, ?) ORDER BY i.seq",
+            (group_id, *CLOSED),
+        )
+        closed_source = (
+            "SELECT i.*"
+            + (
+                ""
+                if full
+                else ", ROW_NUMBER() OVER (PARTITION BY i.book_id ORDER BY i.seq DESC) AS rn"
+            )
+            + " FROM memory_book_items i JOIN memory_books b ON b.book_id = i.book_id"
+            " WHERE b.group_id = ? AND i.status IN (?, ?)"
+        )
+        if full:
+            closed_rows = self.database.read(closed_source + " ORDER BY i.seq", (group_id, *CLOSED))
+        else:
+            closed_rows = self.database.read(
+                f"SELECT * FROM ({closed_source}) WHERE rn <= ? ORDER BY seq",
+                (group_id, *CLOSED, CLOSED_TAIL),
+            )
+
+        def item_of(row: Any) -> dict[str, Any]:
+            return {
                 "item_id": str(row["item_id"]),
                 "seq": int(row["seq"]),
                 "title": str(row["title"]),
@@ -556,11 +603,38 @@ class MemoryBookService:
                 "created_at": str(row["created_at"]),
                 "updated_at": str(row["updated_at"]),
             }
-            book["items"].append(item)
-            book["total"] += 1
-            book["counts"][item["status"]] = book["counts"].get(item["status"], 0) + 1
-            if item["status"] not in CLOSED:
-                book["open"] += 1
+
+        # 一本账一条记录；空账本也留着（摆不摆由界面决定）。
+        books: dict[str, dict[str, Any]] = {}
+        for row in book_rows:
+            book_id = str(row["book_id"])
+            books[book_id] = {
+                "book_id": book_id,
+                "harness_id": str(row["harness_id"]),
+                "updated_at": str(row["updated_at"]),
+                "total": 0,
+                "counts": {status: 0 for status in STATUSES},
+                "open": 0,
+                "closed_total": 0,
+                "truncated": False,
+                "items": [],
+            }
+        for row in count_rows:
+            books[str(row["book_id"])]["counts"][str(row["status"])] = int(row["n"])
+        for book in books.values():
+            book["total"] = sum(book["counts"].values())
+            book["closed_total"] = book["counts"][STATUS_DONE] + book["counts"][STATUS_DROPPED]
+            book["open"] = book["total"] - book["closed_total"]
+        shown_closed: dict[str, int] = {}
+        for row in open_rows:
+            books[str(row["book_id"])]["items"].append(item_of(row))
+        for row in closed_rows:
+            book_id = str(row["book_id"])
+            books[book_id]["items"].append(item_of(row))
+            shown_closed[book_id] = shown_closed.get(book_id, 0) + 1
+        for book_id, book in books.items():
+            book["items"].sort(key=lambda item: int(item["seq"]))
+            book["truncated"] = book["closed_total"] > shown_closed.get(book_id, 0)
         # 最近有动静的排前面：人打开面板先要看的是"刚才谁列了东西"。
         return sorted(books.values(), key=lambda b: b["updated_at"], reverse=True)
 
@@ -573,16 +647,18 @@ class MemoryBookService:
         连着给出来，人（和模型）才知道"我一共列过多少、结掉多少"——这正是压缩
         之后最容易丢的那部分信息。
         """
-        items = self.items(group_id=group_id, harness_id=harness_id)
-        if not items:
+        # 计数走 summary（SQL 聚合、全量口径）：items() 现在只回最近 CLOSED_TAIL
+        # 条已收尾，拿它数「一共多少条」会少报。
+        summary = self.summary(group_id=group_id, harness_id=harness_id)
+        total = int(summary["total"])
+        if not total:
             return ""
-        counts = {status: 0 for status in STATUSES}
-        for item in items:
-            counts[str(item["status"])] = counts.get(str(item["status"]), 0) + 1
+        counts = summary["counts"]
+        items = self.items(group_id=group_id, harness_id=harness_id)
         open_items = [i for i in items if str(i["status"]) not in CLOSED]
         if not open_items:
             return (
-                f"[任务账本] 平台替你记着 {len(items)} 条，全部已收尾"
+                f"[任务账本] 平台替你记着 {total} 条，全部已收尾"
                 f"（已完成 {counts[STATUS_DONE]} / 放弃 {counts[STATUS_DROPPED]}）。"
                 "没有未完成的遗留。"
             )
@@ -598,7 +674,7 @@ class MemoryBookService:
         header = (
             f"[任务账本] 平台替你保留的清单：未完成 {len(open_items)} 条 / "
             f"已完成 {counts[STATUS_DONE]} / 已完成部分 {counts[STATUS_PARTIAL]} / "
-            f"放弃 {counts[STATUS_DROPPED]}，共 {len(items)} 条。"
+            f"放弃 {counts[STATUS_DROPPED]}，共 {total} 条。"
             "这些是你之前列过的，不随对话压缩消失。"
         )
         return header + "\n" + "\n".join(lines)

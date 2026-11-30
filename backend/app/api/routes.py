@@ -3995,10 +3995,19 @@ def read_ledger(
     database: DatabaseDep,
     principal: _guard("ledger:read"),
     harness_id: str | None = None,
+    full: bool = False,
 ) -> dict[str, Any]:
-    """读一本账：条目、五档计数、未收尾条数。"""
+    """读一本账：条目、五档计数、未收尾条数。
+
+    条目默认是**有界**的（未收尾全部 + 最近 ``CLOSED_TAIL`` 条已收尾）；``?full=1``
+    才回整本 —— 一本用了很久的账，全量 JSON 能到 MB 级（2026-11-30 实测 5000 条
+    ≈1.2MB），而调用方几乎总是只缺最近几条。计数字段始终是全量的。
+    """
     who = _ledger_identity(principal, harness_id)
-    return MemoryBookService(database).summary(group_id=group_id, harness_id=who)
+    service = MemoryBookService(database)
+    payload = service.summary(group_id=group_id, harness_id=who)
+    payload["items"] = service.items(group_id=group_id, harness_id=who, full=full)
+    return payload
 
 
 @ledger.get("/books")
@@ -4006,6 +4015,7 @@ def read_ledger_books(
     group_id: str,
     database: DatabaseDep,
     principal: _guard("ledger:read"),
+    full: bool = False,
 ) -> dict[str, Any]:
     """本群所有窗口的账本 —— **只给人看**。
 
@@ -4024,7 +4034,7 @@ def read_ledger_books(
         )
     return {
         "group_id": group_id,
-        "books": MemoryBookService(database).books(group_id=group_id),
+        "books": MemoryBookService(database).books(group_id=group_id, full=full),
     }
 
 

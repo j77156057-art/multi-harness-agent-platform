@@ -11,7 +11,7 @@ import pytest
 from app.agenttools.ledger_tools import ledger_tools
 from app.agenttools.mcp import Attempt, registry_for
 from app.agenttools.registry import ToolRefused
-from app.ledger.service import MemoryBookService, record_task_claim
+from app.ledger.service import MemoryBookService, ensure_book, record_task_claim
 from tests.claim_support import make_database, seed_project, seed_task
 
 GROUP = "G-1"
@@ -172,3 +172,35 @@ def test_registry_gains_the_ledger_tools_only_with_a_database(env):
 
     with_db = registry_for(attempt, database=db)
     assert {"ledger_add", "ledger_set"} <= set(with_db)
+
+
+def test_a_task_stops_at_fifty_open_steps(env):
+    """账本不是日志：同一条任务挂满 50 步没收拾，就该先收尾再记。"""
+    tools, db = env
+    with db.transaction() as conn:
+        book_id = ensure_book(conn, group_id=GROUP, harness_id="pi")
+        for index in range(50):
+            conn.execute(
+                "INSERT INTO memory_book_items(item_id, book_id, seq, title, status, reason,"
+                " task_id, source, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    f"mi-step-{index}",
+                    book_id,
+                    index + 1,
+                    f"第 {index} 步",
+                    "doing",
+                    None,
+                    TASK,
+                    "harness",
+                    "2026-11-30T00:00:00Z",
+                    "2026-11-30T00:00:00Z",
+                ),
+            )
+
+    with pytest.raises(ToolRefused, match="50 步"):
+        tools["ledger_add"].run({"title": "第 51 步"})
+
+    # 收拾掉一条就能继续记 —— 上限是"挂着没收拾的"，不是总量。
+    first = db.read("SELECT item_id FROM memory_book_items ORDER BY seq LIMIT 1")[0]["item_id"]
+    tools["ledger_set"].run({"item_id": first, "status": "done"})
+    assert "已记下" in tools["ledger_add"].run({"title": "第 51 步"})
