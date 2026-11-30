@@ -13,7 +13,7 @@ from app.api import routes
 from app.api.errors import ApiError, envelope, install_error_handlers
 from app.boot import check_spec_on_startup
 from app.config import settings
-from app.db.connection import Database
+from app.db.connection import RETRY_WARN_RATIO, Database
 from app.git.repo import CanonicalRepo
 from app.pool import routes as pool_routes
 from app.relay import routes as relay_routes
@@ -78,17 +78,41 @@ def health_payload(database: Database, *, version: str) -> dict[str, Any]:
     「打开撞关闭」还是「WAL 恢复」，分桶能：``SQLITE_READONLY_RECOVERY`` 意味着
     后者 —— 那是要单独看待的一类。
 
-    两个都放在顶层而不是 ``config`` 里：这是运行时读数，不是配置。只统计后端这个
-    实例 —— worker 进程各自持有自己的 ``Database``，它们的计数不在这里。
+    ``begin_retry_ratio`` / ``begin_retries_degraded`` 是**阈值**：分母是底层
+    BEGIN 尝试数（``begin_begins + begin_retries``），样本不足
+    ``RETRY_WARN_MIN_BEGINS`` 时不判。越过线时 ``warnings`` 里给一条人话 ——
+    ``status`` 仍然是 ``ok``：存活探针不该因为一条重试率就被编排当成进程死了，
+    降级写在 warnings 与 degraded 里，让人和脚本各取所需。
+
+    这些都在顶层而不是 ``config`` 里：运行时读数，不是配置。只统计后端这个实例
+    —— worker 进程各自持有自己的 ``Database``，它们的计数不在这里。
     """
-    retries, codes = database.retry_snapshot()
+    health = database.retry_health()
+    warnings: list[dict[str, Any]] = []
+    if health["degraded"]:
+        warnings.append(
+            {
+                "code": "db.begin_retry_ratio",
+                "message": (
+                    f"BEGIN 重试率 {health['ratio']:.1%} 越过 {RETRY_WARN_RATIO:.0%}："
+                    "WAL 首开在反复重建 shm。看 begin_retry_codes 分辨是 "
+                    "SQLITE_READONLY 还是 SQLITE_READONLY_RECOVERY。"
+                ),
+                "begin_retries": health["retries"],
+                "begin_begins": health["begins"],
+            }
+        )
     return {
         "status": "ok",
         "service": "agent-platform-mvp",
         "version": version,
         "config": settings.summary(),
-        "begin_retries": retries,
-        "begin_retry_codes": codes,
+        "begin_retries": health["retries"],
+        "begin_retry_codes": health["codes"],
+        "begin_begins": health["begins"],
+        "begin_retry_ratio": health["ratio"],
+        "begin_retries_degraded": health["degraded"],
+        "warnings": warnings,
     }
 
 

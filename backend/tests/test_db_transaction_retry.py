@@ -160,3 +160,75 @@ def test_retries_are_bucketed_by_sqlite_error_name(tmp_path, monkeypatch):
     total, codes = db.retry_snapshot()
     codes["SQLITE_READONLY"] = 999
     assert total == 3 and db.begin_retry_codes == {"SQLITE_READONLY": 3}
+
+
+# ------------------------------------------------- 第 5 项：阈值与告警
+
+
+def test_every_successful_begin_is_counted_as_the_denominator(tmp_path):
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    assert db.begin_begins == 0
+
+    with db.transaction() as conn:
+        conn.execute("SELECT 1")
+    with db.transaction() as conn:
+        conn.execute("SELECT 1")
+
+    assert db.begin_begins == 2, "两次事务就是两个分母"
+    health = db.retry_health()
+    assert health["attempts"] == 2
+    assert health["ratio"] == 0.0
+    assert health["degraded"] is False
+
+
+def test_a_small_sample_never_declares_degraded(tmp_path):
+    """50 次事务里 10 次重试是 16.7%，但样本不够 —— 一上来就告警只会让人关掉告警。"""
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    db.begin_begins = 50
+    db.begin_retries = 10
+
+    health = db.retry_health()
+
+    assert health["ratio"] > 0.05
+    assert health["degraded"] is False, "样本不足 100 次事务，不判"
+
+
+def test_crossing_the_line_reports_degraded_without_breaking_the_probe(tmp_path):
+    from app.api.app import health_payload
+
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    db.begin_begins = 200
+    db.begin_retries = 20  # 20 / 220 = 9.1%
+
+    payload = health_payload(db, version="test-1")
+
+    assert payload["status"] == "ok", "存活探针不因为一条重试率就翻成 503 语义"
+    assert payload["begin_retries_degraded"] is True
+    assert payload["begin_retry_ratio"] > 0.05
+    assert len(payload["warnings"]) == 1
+    assert payload["warnings"][0]["code"] == "db.begin_retry_ratio"
+    assert "READONLY" in payload["warnings"][0]["message"]
+
+
+def test_the_line_prints_once_and_rearms_after_recovering(tmp_path, capsys):
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    db.begin_begins = 200
+    db.begin_retries = 20
+
+    db._note_retry(sqlite3.OperationalError("transient"))  # 21/221 = 9.5% → 越线
+    first = capsys.readouterr().err
+    assert "越过" in first and "告警线" in first, "越过线要在日志里说出来"
+
+    db._note_retry(sqlite3.OperationalError("transient"))  # 仍然越线，但不再刷屏
+    assert capsys.readouterr().err == ""
+
+    # 回落后重置：下次再越线还能看见一行，而不是一辈子只报一次。
+    db.begin_retries = 1
+    assert db.retry_health()["degraded"] is False
+    db.begin_retries = 20
+    db._note_retry(sqlite3.OperationalError("transient"))
+    assert "越过" in capsys.readouterr().err

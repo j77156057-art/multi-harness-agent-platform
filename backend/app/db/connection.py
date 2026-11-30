@@ -10,11 +10,13 @@ from __future__ import annotations
 import errno
 import os
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from app.config import settings
 from app.db.migrations import apply_migrations
@@ -40,6 +42,14 @@ _LOCK_POLL_S = 0.02
 #: 重试用尽仍失败就抛原错误：真的只读盘不该被"重试"掩盖成偶发。
 _BEGIN_ATTEMPTS = 5
 _BEGIN_BACKOFF_S = (0.05, 0.15, 0.4, 0.8)
+
+#: 重试率告警线（第 5 项）。
+#:
+#: 5% 不是拍的：稳态实测 1.5%–12%（2026-11-30 生产库多轮），1.5% 是常态，越过 5%
+#: 说明有真东西在反复重建 shm。样本少于 100 次事务不判 —— 几个请求的抖动没有意义，
+#: 一上来就告警只会让人把告警关掉。
+RETRY_WARN_RATIO = 0.05
+RETRY_WARN_MIN_BEGINS = 100
 
 #: 值得重试的 SQLite 主错误码：只读 / 忙 / 被锁，以及 IOERR 的 SHM 扩展族。
 #: IOERR 只认 SHM 那几个（打开、尺寸、加锁、映射）—— 磁盘坏了也重试，只会把
@@ -130,6 +140,10 @@ class Database:
         #: 按 SQLite 错误名分桶（``SQLITE_READONLY`` / ``SQLITE_READONLY_RECOVERY``
         #: / ``SQLITE_BUSY`` …）。总数看不出"撞的是打开窗口还是 WAL 恢复"，分桶能。
         self.begin_retry_codes: dict[str, int] = {}
+        #: 成功开起来的写事务数。只有重试数没有分母，比率就无从谈起 —— 而"3 次"
+        #: 在 20 次事务里是 15%，在 2000 次里是噪音。
+        self.begin_begins = 0
+        self._retry_warned = False
         self._retry_lock = threading.Lock()
 
     def retry_snapshot(self) -> tuple[int, dict[str, int]]:
@@ -140,13 +154,57 @@ class Database:
         with self._retry_lock:
             return self.begin_retries, dict(self.begin_retry_codes)
 
+    def retry_health(self) -> dict[str, Any]:
+        """重试读数 + 是否越过告警线（``/health`` 与测试共用一份判定）。
+
+        比率的分母是**底层 BEGIN 尝试**（成功 + 重试），不是事务数：重试满 5 次才
+        成功的那一次，占比应该算 5/6 而不是 1/1。
+        """
+        with self._retry_lock:
+            retries = self.begin_retries
+            begins = self.begin_begins
+            codes = dict(self.begin_retry_codes)
+            attempts = begins + retries
+            ratio = retries / attempts if attempts else 0.0
+            degraded = begins >= RETRY_WARN_MIN_BEGINS and ratio >= RETRY_WARN_RATIO
+            if not degraded:
+                # 回落后重新允许告警：下次再越线还能看见一行，而不是一辈子只报一次。
+                self._retry_warned = False
+        return {
+            "retries": retries,
+            "begins": begins,
+            "attempts": attempts,
+            "ratio": round(ratio, 4),
+            "degraded": degraded,
+            "codes": codes,
+        }
+
     def _note_retry(self, exc: sqlite3.OperationalError) -> None:
         name = getattr(exc, "sqlite_errorname", None) or (
             f"CODE_{getattr(exc, 'sqlite_errorcode', 'unknown')}"
         )
+        warn: tuple[int, float] | None = None
         with self._retry_lock:
             self.begin_retries += 1
             self.begin_retry_codes[name] = self.begin_retry_codes.get(name, 0) + 1
+            attempts = self.begin_begins + self.begin_retries
+            ratio = self.begin_retries / attempts if attempts else 0.0
+            if (
+                not self._retry_warned
+                and self.begin_begins >= RETRY_WARN_MIN_BEGINS
+                and ratio >= RETRY_WARN_RATIO
+            ):
+                self._retry_warned = True
+                warn = (self.begin_retries, ratio)
+        if warn is not None:
+            # 越过告警线时打一行：/health 是"去看才知道"，日志是"路过就看见"。
+            # 只在首次越过时打，回落后重置，免得每次重试都刷屏把日志淹掉。
+            print(
+                f"[db] BEGIN 重试率 {warn[1]:.1%}（{warn[0]} 次重试）越过 "
+                f"{RETRY_WARN_RATIO:.0%} 告警线：WAL 首开在反复重建 shm。"
+                "看 /health 的 begin_retry_codes 分辨是 READONLY 还是 READONLY_RECOVERY。",
+                file=sys.stderr,
+            )
 
     def _open_connection(self) -> sqlite3.Connection:
         """Open and configure one connection (no transaction, no WAL change).
@@ -253,6 +311,8 @@ class Database:
             conn = self._open_connection()
             try:
                 conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                with self._retry_lock:
+                    self.begin_begins += 1
                 break
             except sqlite3.OperationalError as exc:
                 conn.close()
