@@ -89,6 +89,11 @@ class Settings:
         # --- 巡检器家族（docs/proposals/sweeper-family.md §4；参数集中）---
         self.sweeper_enabled: bool = _env_bool("AP_SWEEPER_ENABLED", True)
         self.sweeper_interval_seconds: int = int(os.environ.get("AP_SWEEPER_INTERVAL", "60"))
+        #: 窗口能力探测的兜底周期。正常由 worker 每 300s 自报，这个只负责"探测面别
+        #: 整天空白"；``0`` 关掉。
+        self.probe_heartbeat_seconds: int = int(
+            os.environ.get("AP_PROBE_HEARTBEAT_SECONDS", "21600")
+        )
         self.aging_multiplier: float = float(os.environ.get("AP_AGING_MULTIPLIER", "2"))
         self.block_sla_minutes: int = int(os.environ.get("AP_BLOCK_SLA_MINUTES", "60"))
         self.review_wait_sla_minutes: int = int(os.environ.get("AP_REVIEW_WAIT_SLA_MINUTES", "60"))
