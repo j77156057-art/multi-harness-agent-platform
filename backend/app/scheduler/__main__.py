@@ -35,6 +35,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--interval", type=int, default=None, help="seconds between rounds (with --loop)"
     )
+    parser.add_argument(
+        "--periodic-only",
+        action="store_true",
+        help="只跑到期的周期任务，不跑 sweeps（受管环境里回收工作树会被拦时用）",
+    )
     args = parser.parse_args(argv)
 
     if args.loop and not settings.sweeper_enabled:
@@ -53,8 +58,9 @@ def main(argv: list[str] | None = None) -> int:
 
     interval = args.interval or settings.sweeper_interval_seconds
     while True:
-        for report in run_all_sweeps(database, repo=repo):
-            print(json.dumps(report.as_json(), ensure_ascii=False))
+        if not args.periodic_only:
+            for report in run_all_sweeps(database, repo=repo):
+                print(json.dumps(report.as_json(), ensure_ascii=False))
         # 周期任务（自己的时钟，不是每轮都跑）：到期的才出现在这里。
         for entry in run_due_jobs(database):
             print(json.dumps(entry, ensure_ascii=False))

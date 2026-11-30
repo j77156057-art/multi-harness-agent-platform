@@ -113,3 +113,30 @@ def test_the_builtin_job_follows_the_setting(tmp_path, monkeypatch):
     (job,) = builtin_jobs()
     assert job.name == "capability_probe_heartbeat"
     assert job.every_seconds == 21600
+
+
+def test_periodic_only_mode_skips_sweeps(tmp_path, monkeypatch):
+    """受管环境里回收工作树会被删除守卫拦；这个模式只跑周期任务。"""
+    from app.scheduler import __main__ as scheduler_main
+
+    db_file = tmp_path / "state.db"
+    db_file.write_bytes(b"")
+    database = Database(db_file)
+    called = {"sweeps": 0, "periodic": 0}
+
+    class _NoRepo:
+        @staticmethod
+        def from_settings():
+            raise RuntimeError("no canonical repo in this test")
+
+    monkeypatch.setattr(scheduler_main, "Database", lambda: database)
+    monkeypatch.setattr(scheduler_main, "CanonicalRepo", _NoRepo)
+    monkeypatch.setattr(
+        scheduler_main, "run_all_sweeps", lambda *a, **k: called.__setitem__("sweeps", 1) or []
+    )
+    monkeypatch.setattr(
+        scheduler_main, "run_due_jobs", lambda *a, **k: called.__setitem__("periodic", 1) or []
+    )
+
+    assert scheduler_main.main(["--once", "--periodic-only"]) == 0
+    assert called == {"sweeps": 0, "periodic": 1}
