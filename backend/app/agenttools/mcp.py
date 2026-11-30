@@ -66,6 +66,10 @@ class Attempt:
     harness_id: str
     worktree: Path
     paths: tuple[str, ...]
+    #: 这条活属于哪个分组 —— 账本按 (group, harness) 分本，账本工具要用它。
+    #: 放末尾带默认值：只关心文件工具的调用点（和测试）不必都跟着改；空值在
+    #: 工具层会被拒绝，而不是悄悄写到一本空群名的账上。
+    group_id: str = ""
 
 
 class McpRefused(Exception):
@@ -164,9 +168,21 @@ def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
-def registry_for(attempt: Attempt) -> dict[str, Tool]:
+def registry_for(attempt: Attempt, *, database: Any = None) -> dict[str, Tool]:
+    """This attempt's tool table.
+
+    文件工具只需要工位；账本工具要写库，所以由调用方把 ``database`` 递进来。
+    不传就是一个纯文件工具箱 —— 只读场景与老测试仍然这么用，行为不变。
+    """
     floor = Floor(root=attempt.worktree, paths=attempt.paths)
-    return build_registry(floor)
+    tools = build_registry(floor)
+    if database is not None:
+        # 局部 import：账本工具反过来要用 ``Attempt`` 的类型，放在模块顶部会绕成
+        # 一个环。它只在真的要给窗口开账本时才加载。
+        from app.agenttools.ledger_tools import ledger_tools
+
+        tools.update(ledger_tools(attempt, database))
+    return tools
 
 
 def spec_paths(content_json: str, task_id: str) -> tuple[str, ...]:

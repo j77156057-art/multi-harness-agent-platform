@@ -405,8 +405,14 @@ class MemoryBookService:
         status: str | None = None,
         reason: str | None = None,
         actor: str | None = None,
+        sources: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
-        """改状态（或补理由）。不能改标题、不能删条目 —— 那等于重写历史。"""
+        """改状态（或补理由）。不能改标题、不能删条目 —— 那等于重写历史。
+
+        ``sources`` 是给窗口工具用的闸：窗口只能改 ``harness`` 那一类（自己记的
+        细步骤），platform 粗账与 human 手写的事实不归它改。越纲与不存在回同一
+        句 ``unknown item``，不让人借报错探别人的账。
+        """
         if status is not None:
             self._check_status(status, reason)
         with self.database.transaction() as conn:
@@ -420,6 +426,8 @@ class MemoryBookService:
                 raise LedgerError(f"unknown item: {item_id}")
             # 越权与不存在用同一个答复：不让调用方借错误信息探别人的账。
             if str(row["group_id"]) != group_id or str(row["harness_id"]) != harness_id:
+                raise LedgerError(f"unknown item: {item_id}")
+            if sources is not None and str(row["source"]) not in sources:
                 raise LedgerError(f"unknown item: {item_id}")
 
             new_status = str(row["status"]) if status is None else status

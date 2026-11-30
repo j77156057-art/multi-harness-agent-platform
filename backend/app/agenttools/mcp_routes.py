@@ -47,7 +47,9 @@ def _attempt(database: Database, *, task_id: str, attempt_id: str) -> mcp.Attemp
     worktree = str(row["path"] or "").strip()
     if not worktree:
         raise ApiError("agenttools.no_workspace", 409, "这次尝试还没有工作树，工具暂时用不了")
-    current = database.read("SELECT current_attempt_id FROM tasks WHERE task_id = ?", (task_id,))
+    current = database.read(
+        "SELECT current_attempt_id, group_id FROM tasks WHERE task_id = ?", (task_id,)
+    )
     if not current or str(current[0]["current_attempt_id"] or "") != attempt_id:
         # A finished or superseded attempt must not keep editing the tree: the
         # platform may already have submitted, verified or recycled it.
@@ -74,6 +76,8 @@ def _attempt(database: Database, *, task_id: str, attempt_id: str) -> mcp.Attemp
         harness_id=str(row["owner"] or ""),
         worktree=root,
         paths=paths,
+        # 账本按 (group, harness) 分本：只给窗口它自己这一本。
+        group_id=str(current[0]["group_id"] or ""),
     )
 
 
@@ -111,7 +115,7 @@ async def mcp_endpoint(
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ApiError("agenttools.bad_json", 400, "请求体不是 JSON") from exc
 
-    tools = mcp.registry_for(attempt)
+    tools = mcp.registry_for(attempt, database=database)
     messages = payload if isinstance(payload, list) else [payload]
     answers = [answer for answer in (mcp.handle(item, tools) for item in messages) if answer]
     if not answers:
