@@ -7341,15 +7341,25 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
         const shown = pending.slice(0, 6);
         const more = pending.length - shown.length;
         const items = shown
-          .map(
-            (item) => `<li class="flat-ledger-item is-${escape(item.status)}">
+          .map((item) => {
+            // 来源标记只给「不是窗口自己记的」那两类：平台替你记的粗账、人手写
+            // 的条目。窗口自己记的是默认，每行都标一个反而全是噪音。
+            const src =
+              item.source === 'platform' ? '平台' : item.source === 'human' ? '人' : '';
+            return `<li class="flat-ledger-item is-${escape(item.status)}"${
+              src ? ` data-source="${escape(item.source)}"` : ''
+            }>
               <span class="flat-ledger-tag is-${escape(item.status)}">${escape(
                 LEDGER_STATUS_LABEL[item.status] || item.status,
               )}</span>
-              <b>#${escape(String(item.seq))} ${escape(item.title)}</b>
+              <b>#${escape(String(item.seq))}${
+                // 标记放在序号后、标题前：放标题尾巴上会被右栏挤成孤立的一行，
+                // 看着像标签掉了；放在前面，折行时标题跟着走，标记不会孤悬。
+                src ? `<span class="flat-ledger-src">${src}</span>` : ''
+              } ${escape(item.title)}</b>
               ${item.reason ? `<span class="flat-ledger-reason">${escape(item.reason)}</span>` : ''}
-            </li>`,
-          )
+            </li>`;
+          })
           .join('');
         return `<div class="flat-ledger-book">
           <p class="flat-ledger-head"><b>${escape(harnessName(book.harness_id))}</b>
@@ -7374,7 +7384,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
           // 一句来源说明：这张清单里既有平台按任务自动记的（开工 → 收尾），
           // 也有窗口自己拆的步骤。不说这一句，人会以为"我没让它记过"。
           booksHtml
-            ? '<p class="flat-note">每条领过的活由平台自动记一条；窗口自己拆的步骤也在这里。</p>'
+            ? '<p class="flat-note">标「平台」「人」的不是窗口记的，其余是。</p>'
             : ''
         }
         ${booksHtml}

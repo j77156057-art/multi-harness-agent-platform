@@ -1381,6 +1381,20 @@
 .flat-list li.flat-ledger-item { display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: 2px 7px; }
 .flat-ledger-item b { font-size: 12px; font-weight: 550; color: var(--ao-ink); }
 
+/* 来源标记：只有「平台替你记的」与「人手写的」才标，窗口自己记的是默认。
+   比标题再小一号、更淡 —— 它是注记，不是内容。放在序号后、标题前：塞在标题
+   尾巴上时，右栏的宽度会把它挤成孤立的一行，看着像标签掉了。 */
+.flat-ledger-item .flat-ledger-src {
+  margin-right: 3px;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--ao-ink-faint);
+  white-space: nowrap;
+}
+/* 括号用生成内容：视觉上是〔平台〕，读屏与 innerText 里只有「平台」两个字。 */
+.flat-ledger-item .flat-ledger-src::before { content: '〔'; }
+.flat-ledger-item .flat-ledger-src::after { content: '〕'; }
+
 .flat-list .flat-ledger-tag {
   padding: 1px 6px;
   border: 1px solid var(--ao-line);

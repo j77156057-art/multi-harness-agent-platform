@@ -72,7 +72,7 @@ const BOOKS = {
       counts: { todo: 1, doing: 1, done: 1, partial: 1, dropped: 0 },
       updated_at: at(-3),
       items: [
-        { item_id: 'mi-1', seq: 1, title: '读一遍方案第三节', status: 'todo', reason: null, task_id: null, source: 'harness', created_at: at(-60), updated_at: at(-60) },
+        { item_id: 'mi-1', seq: 1, title: '读一遍方案第三节', status: 'todo', reason: null, task_id: null, source: 'platform', created_at: at(-60), updated_at: at(-60) },
         { item_id: 'mi-2', seq: 2, title: '改 A 模块的入口', status: 'doing', reason: null, task_id: null, source: 'harness', created_at: at(-50), updated_at: at(-10) },
         { item_id: 'mi-3', seq: 3, title: '跑通回归', status: 'done', reason: null, task_id: null, source: 'harness', created_at: at(-40), updated_at: at(-8) },
         { item_id: 'mi-4', seq: 4, title: '压测 200 并发', status: 'partial', reason: '本机只有 4 核，条件不允许', task_id: null, source: 'harness', created_at: at(-30), updated_at: at(-3) },
@@ -86,7 +86,7 @@ const BOOKS = {
       counts: { todo: 1, doing: 0, done: 0, partial: 0, dropped: 1 },
       updated_at: at(-20),
       items: [
-        { item_id: 'mi-5', seq: 1, title: '补一段接口说明', status: 'todo', reason: null, task_id: null, source: 'harness', created_at: at(-25), updated_at: at(-25) },
+        { item_id: 'mi-5', seq: 1, title: '补一段接口说明', status: 'todo', reason: null, task_id: null, source: 'human', created_at: at(-25), updated_at: at(-25) },
         { item_id: 'mi-6', seq: 2, title: '重构通信层', status: 'dropped', reason: '方案已改，这条不做了', task_id: null, source: 'harness', created_at: at(-22), updated_at: at(-20) },
       ],
     },
@@ -179,6 +179,17 @@ try {
   // 5. 已完成只给计数，不逐条列
   assert.match(text, /已完成 1/, '已完成给计数');
   assert.ok(!text.includes('跑通回归'), '已完成的条目不逐条占地方');
+
+  // 6. 来源标记：只有「平台替你记的」和「人手写的」才标，窗口自己记的是默认。
+  const srcMarks = card.locator('.flat-ledger-src');
+  assert.equal(await srcMarks.count(), 2, '两条非窗口来源的条目各一个标记');
+  assert.deepEqual((await srcMarks.allInnerTexts()).sort(), ['人', '平台'], '标记写的是「平台」「人」');
+  assert.equal(
+    await card.locator('.flat-ledger-item.is-doing').locator('.flat-ledger-src').count(),
+    0,
+    '窗口自己记的不标 —— 每行都标反而是噪音',
+  );
+  assert.match(text, /不是窗口记的/, '卡片里有一句说明标记的意思');
 
   fs.mkdirSync(shots, { recursive: true });
   await page.locator('.flat-rail').screenshot({
