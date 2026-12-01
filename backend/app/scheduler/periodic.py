@@ -22,6 +22,7 @@ from pathlib import Path
 
 from app.config import settings
 from app.db.connection import Database
+from app.scheduler.archive_report import archive_inventory_job
 from app.scheduler.probe_heartbeat import probe_heartbeat
 
 STATE_FILE = "periodic-jobs.json"
@@ -43,6 +44,14 @@ def builtin_jobs() -> tuple[PeriodicJob, ...]:
                 name="capability_probe_heartbeat",
                 every_seconds=settings.probe_heartbeat_seconds,
                 run=probe_heartbeat,
+            )
+        )
+    if settings.archive_report_seconds > 0:
+        jobs.append(
+            PeriodicJob(
+                name="archive_inventory",
+                every_seconds=settings.archive_report_seconds,
+                run=archive_inventory_job,
             )
         )
     return tuple(jobs)

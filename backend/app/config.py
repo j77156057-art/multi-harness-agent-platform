@@ -107,6 +107,9 @@ class Settings:
         self.archive_orphan_retain_days: int = int(
             os.environ.get("AP_ARCHIVE_ORPHAN_RETAIN_DAYS", "7")
         )
+        #: `archives/` 根目录证据包的**只读**盘点周期（秒），默认每天一次；``0`` 关掉。
+        #: 它只统计不删 —— 那批文件是"这条活干过什么"的唯一凭据，删要人拍板。
+        self.archive_report_seconds: int = int(os.environ.get("AP_ARCHIVE_REPORT_SECONDS", "86400"))
         #: 窗口能力探测的兜底周期。正常由 worker 每 300s 自报，这个只负责"探测面别
         #: 整天空白"；``0`` 关掉。
         self.probe_heartbeat_seconds: int = int(
