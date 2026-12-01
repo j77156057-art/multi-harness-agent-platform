@@ -4,6 +4,7 @@
 `python -m app.scheduler` runs them as a process.
 """
 
+from app.scheduler.archive_gc import sweep_archive_gc
 from app.scheduler.report import SweepReport
 from app.scheduler.runner import SWEEPS, run_all_sweeps
 from app.scheduler.sweeps import (
@@ -31,6 +32,7 @@ __all__ = [
     "SweepReport",
     "run_all_sweeps",
     "sweep_aging",
+    "sweep_archive_gc",
     "sweep_attempt_reconcile",
     "sweep_blocked_sla",
     "sweep_budget",

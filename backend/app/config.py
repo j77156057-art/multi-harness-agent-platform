@@ -102,6 +102,11 @@ class Settings:
         #: checkpoint 之后把 WAL 文件截到这个大小（``journal_size_limit``）。单靠
         #: autocheckpoint 只压低峰值，文件仍停在高水位；两者一起才是"稳态 1MB"。
         self.db_wal_size_limit_kb: int = int(os.environ.get("AP_DB_WAL_SIZE_LIMIT_KB", "1024"))
+        #: 孤儿归档（``data/archives/orphans/*.bundle``）的保留天数。根目录下按
+        #: attempt 命名的证据包**不**受它影响 —— 那条路径没有自动删除。
+        self.archive_orphan_retain_days: int = int(
+            os.environ.get("AP_ARCHIVE_ORPHAN_RETAIN_DAYS", "7")
+        )
         #: 窗口能力探测的兜底周期。正常由 worker 每 300s 自报，这个只负责"探测面别
         #: 整天空白"；``0`` 关掉。
         self.probe_heartbeat_seconds: int = int(

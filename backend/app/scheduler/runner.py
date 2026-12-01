@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 
 from app.db.connection import Database
 from app.git.repo import CanonicalRepo
+from app.scheduler.archive_gc import sweep_archive_gc
 from app.scheduler.report import SweepReport
 from app.scheduler.sweeps import (
     sweep_aging,
@@ -71,6 +72,8 @@ SWEEPS: tuple[tuple[str, Sweep], ...] = (
     ("drift", sweep_drift),
     ("budget", sweep_budget),
     ("worktree_recycle", sweep_worktree_recycle),
+    # 孤儿归档的保留期紧跟着回收：它清的就是上一步（以及历史轮次）打出来的那些包。
+    ("archive_gc", sweep_archive_gc),
     ("human_wait_timeout", sweep_human_wait_timeout),
     ("escalation_reminder", sweep_escalation_reminder),
     # 收口漏账：任务已经终态/停泊，attempt 还开着就真正关掉，状态记
