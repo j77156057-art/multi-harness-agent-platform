@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import json
 import os
@@ -1837,6 +1838,13 @@ def main():
         settings.worktree_root = Path(args.worktree_root).expanduser().resolve()
     database, repo = Database(), CanonicalRepo.from_settings()
     repo.ensure()
+    # 常驻连接：worker 的主循环是「claim 一次 → 若干短事务 → 睡一会」，正是
+    # "最后一个连接关闭就删 -wal/-shm、下一个连接再重建"的负载。留着它，
+    # BEGIN IMMEDIATE 就不必在那个重建窗口里抢（见 Database.open_keeper）。
+    # 这个函数是个大 while True，没有天然的收尾点 —— atexit 比拆循环干净。
+    if settings.db_keeper_enabled:
+        atexit.register(database.close_keeper)
+        database.open_keeper()
     last_no_ready_report = 0.0
     # 自报心跳：窗口定期告诉平台"我还在、我是什么适配器"。这条 probe 只写
     # capability_probes（自报能力 vs 登记表、host_mode、是否降级），**不改任务状态、

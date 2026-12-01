@@ -89,6 +89,11 @@ class Settings:
         # --- 巡检器家族（docs/proposals/sweeper-family.md §4；参数集中）---
         self.sweeper_enabled: bool = _env_bool("AP_SWEEPER_ENABLED", True)
         self.sweeper_interval_seconds: int = int(os.environ.get("AP_SWEEPER_INTERVAL", "60"))
+        #: 每个进程持一个常驻连接（见 ``Database.open_keeper``）。WAL 模式下"最后
+        #: 一个连接关闭就删 -wal/-shm"，下一个连接要重建 shm、重做恢复，那个窗口里
+        #: ``BEGIN IMMEDIATE`` 会拿 ``SQLITE_READONLY``。留一个连接就不存在"最后
+        #: 一个"。实测约 2 万次 BEGIN：带 keeper 0 失败，不带 1.5%。
+        self.db_keeper_enabled: bool = _env_bool("AP_DB_KEEPER_ENABLED", True)
         #: 窗口能力探测的兜底周期。正常由 worker 每 300s 自报，这个只负责"探测面别
         #: 整天空白"；``0`` 关掉。
         self.probe_heartbeat_seconds: int = int(

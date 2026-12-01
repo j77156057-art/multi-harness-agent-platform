@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -232,3 +233,174 @@ def test_the_line_prints_once_and_rearms_after_recovering(tmp_path, capsys):
     db.begin_retries = 20
     db._note_retry(sqlite3.OperationalError("transient"))
     assert "越过" in capsys.readouterr().err
+
+
+# ---------------------------------------- keeper：别留"最后一个连接"
+
+
+def test_the_wal_index_is_deleted_without_a_keeper(tmp_path):
+    """先证明机制存在：没有常驻连接时，最后一个连接一关，-shm 就被删了。"""
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    with db.transaction() as conn:
+        conn.execute("CREATE TABLE t(x)")
+
+    assert not Path(str(db.path) + "-shm").exists()
+
+
+def test_a_keeper_keeps_the_wal_index_alive(tmp_path):
+    """常驻连接在 → 不存在"最后一个连接" → 每轮开合的连接不必重建 shm。
+
+    这是实测里 BEGIN 失败率 1.5% → 0% 的原因，不是"睡得更久"。
+    """
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    with db.transaction() as conn:
+        conn.execute("CREATE TABLE t(x)")
+
+    assert db.open_keeper() is True
+    for _ in range(3):
+        with db.transaction() as conn:
+            conn.execute("INSERT INTO t(x) VALUES (1)")
+        assert Path(str(db.path) + "-shm").exists(), "keeper 在，shm 不该被删"
+    assert db.keeper_open is True
+    assert db.retry_health()["keeper"] is True
+
+    db.close_keeper()
+    assert db.keeper_open is False
+    assert not Path(str(db.path) + "-shm").exists(), "放掉之后又回到「最后一个连接」"
+
+
+def test_open_and_close_keeper_are_idempotent(tmp_path):
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+
+    assert db.open_keeper() is True
+    assert db.open_keeper() is False, "第二次不该再开一个"
+    db.close_keeper()
+    db.close_keeper()  # 再关一次不抛
+
+
+def test_the_keeper_does_not_let_the_wal_grow_without_bound(tmp_path):
+    """常驻连接不能把 WAL 顶成无限增长：autocheckpoint 仍要把它收回去。"""
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    db.open_keeper()
+    try:
+        with db.transaction() as conn:
+            conn.execute("CREATE TABLE t(x)")
+        for _ in range(12):
+            with db.transaction() as conn:
+                conn.executemany("INSERT INTO t(x) VALUES (?)", [("y" * 500,) for _ in range(200)])
+        wal = Path(str(db.path) + "-wal")
+        assert wal.stat().st_size <= 8 * 1024 * 1024, "WAL 被压住了，没有无限增长"
+    finally:
+        db.close_keeper()
+
+
+# ---------------------------------------- 失败按阶段分桶
+
+
+def test_a_body_failure_is_counted_and_never_retried(tmp_path, capsys):
+    """事务体内（语句阶段）失败：计数 + 打一行，**绝不重试**。
+
+    重放整段事务可能重复写（事件流、预算记账都是 append），所以这里只能让它可见，
+    不能让它"自动恢复"。这类失败一旦出现，重试预算再长也没用。
+    """
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    with db.transaction() as conn:
+        conn.execute("CREATE TABLE t(x)")
+
+    with pytest.raises(sqlite3.OperationalError) as excinfo, db.transaction() as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("INSERT INTO t(x) VALUES (1)")
+
+    assert "readonly" in str(excinfo.value).lower()
+    health = db.retry_health()
+    assert health["body_errors"] == {"SQLITE_READONLY": 1}
+    assert health["retries"] == 0, "事务体内失败不走 BEGIN 重试"
+    assert health["exhausted"] == {}
+    assert "事务体内失败" in capsys.readouterr().err
+
+
+def test_the_body_failure_line_prints_once_per_stage_and_code(tmp_path, capsys):
+    """同一个 (阶段, 错误码) 每进程只打一行 —— 真故障时不能把日志刷满。"""
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    with db.transaction() as conn:
+        conn.execute("CREATE TABLE t(x)")
+
+    for _ in range(3):
+        with pytest.raises(sqlite3.OperationalError), db.transaction() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("INSERT INTO t(x) VALUES (1)")
+
+    assert capsys.readouterr().err.count("事务体内失败") == 1
+    assert db.retry_health()["body_errors"] == {"SQLITE_READONLY": 3}
+
+
+def test_exhaustion_is_counted_and_prints_the_timeline(tmp_path, monkeypatch, capsys):
+    """重试用尽：单独计数 + 把 5 次尝试的时间线打出来。
+
+    只有一句 readonly 的时候，永远分不清"窗口比预算长"和"别的东西在按住库"。
+    """
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    _flaky_open(monkeypatch, readonly_times=99)
+
+    with pytest.raises(sqlite3.OperationalError), db.transaction() as conn:
+        conn.execute("SELECT 1")
+
+    health = db.retry_health()
+    assert health["exhausted"] == {"SQLITE_READONLY": 1}
+    assert health["retries"] == connection_module._BEGIN_ATTEMPTS - 1
+    err = capsys.readouterr().err
+    assert f"重试 {connection_module._BEGIN_ATTEMPTS} 次仍失败" in err
+    assert "第1次" in err and f"第{connection_module._BEGIN_ATTEMPTS}次" in err
+
+
+def test_health_payload_separates_the_two_failure_stages(tmp_path):
+    """`/health` 要把"没兜住"和"不在 BEGIN 上"分开报，否则看数字只能猜。"""
+    from app.api.app import health_payload
+
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+
+    payload = health_payload(db, version="t")
+    assert payload["db_keeper"] is False
+    assert payload["begin_exhausted"] == {}
+    assert payload["db_body_errors"] == {}
+
+    db.begin_exhausted["SQLITE_READONLY"] = 2
+    db.body_errors["SQLITE_READONLY"] = 1
+    payload = health_payload(db, version="t")
+
+    codes = {warning["code"] for warning in payload["warnings"]}
+    assert {"db.begin_exhausted", "db.body_error"} <= codes
+
+
+def test_the_backend_lifespan_holds_a_keeper(tmp_path, monkeypatch):
+    """真实启动路径要持住连接 —— 只在 ``Database`` 上做对、启动时没调，等于没修。"""
+    from fastapi.testclient import TestClient
+
+    from app.api import app as app_module
+    from app.config import settings
+    from app.git.repo import CanonicalRepo
+
+    database = Database(tmp_path / "state.db")
+    database.initialize()
+    repo = CanonicalRepo(tmp_path / "canonical.git")
+    repo.ensure()
+
+    # 启动钩子会碰真实 data/ 与 spec：这两个与本题无关，按测试惯例绕开。
+    monkeypatch.setattr(app_module, "check_spec_on_startup", lambda: None)
+    monkeypatch.setattr(settings, "ensure_dirs", lambda: None)
+
+    application = app_module.create_app(database, repo)
+    with TestClient(application, base_url="http://127.0.0.1"):
+        assert database.keeper_open is True
+        assert app_module.health_payload(database, version="t")["db_keeper"] is True
+        assert Path(str(database.path) + "-shm").exists()
+
+    assert database.keeper_open is False, "退出时要放掉，否则文件句柄跟着进程跑"

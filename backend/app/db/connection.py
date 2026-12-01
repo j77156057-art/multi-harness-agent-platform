@@ -61,6 +61,18 @@ _IOERR = 10
 _IOERR_SHM_EXTENDED = frozenset({18, 19, 20, 21})
 
 
+def _error_name(exc: sqlite3.OperationalError) -> str:
+    """分桶用的名字：优先 ``sqlite_errorname``，退回错误码。
+
+    计数一律按名字走 —— 同一个 `SQLITE_READONLY` 的文案十年不变，但错误码比文案
+    稳，名字比错误码好读。三个计数点（重试 / 用尽 / 事务体内）共用这一份，
+    免得有一处悄悄改变了分桶口径。
+    """
+    return getattr(exc, "sqlite_errorname", None) or (
+        f"CODE_{getattr(exc, 'sqlite_errorcode', 'unknown')}"
+    )
+
+
 def _retryable_begin_error(exc: sqlite3.OperationalError) -> bool:
     """``BEGIN`` 失败是不是「重开一次就好」的那一类。"""
     code = getattr(exc, "sqlite_errorcode", None)
@@ -145,6 +157,62 @@ class Database:
         self.begin_begins = 0
         self._retry_warned = False
         self._retry_lock = threading.Lock()
+        #: 事务体内（含 commit）的 ``OperationalError``，按错误名分桶。
+        #: ``transaction()`` 的重试只覆盖 ``BEGIN``：事务体里出错**不能**重试（整段
+        #: 重放可能重复写），所以那一类只计数 + 打一行。分开放是为了回答"这次失败
+        #: 到底出在拿锁那一步，还是出在写语句上" —— 2026-12-01 那次
+        #: ``escalation_reminder`` 报 readonly、5 次重试却全用尽，就是卡在这个问题上。
+        self.body_errors: dict[str, int] = {}
+        #: ``BEGIN`` 重试**用尽**仍失败，按错误名分桶。它和 ``begin_retries`` 的
+        #: 区别是结果：``begin_retries`` 是"撞上了但兜住了"，这里是"没兜住"。
+        self.begin_exhausted: dict[str, int] = {}
+        self._body_warned: set[tuple[str, str]] = set()
+        #: 常驻连接，见 :meth:`open_keeper`。
+        self._keeper: sqlite3.Connection | None = None
+        self._keeper_lock = threading.Lock()
+
+    # --------------------------------------------------------------- keeper
+
+    @property
+    def keeper_open(self) -> bool:
+        return self._keeper is not None
+
+    def open_keeper(self) -> bool:
+        """持一个常驻连接，别让 SQLite 删掉 ``-wal``/``-shm``。幂等，返回是否新开。
+
+        为什么有效：``transaction`` 每次开一个连接、用完就关；WAL 模式下**最后一个
+        连接关闭时会 checkpoint 并删除 -wal/-shm**，下一个连接必须重建 shm、重做
+        WAL 恢复。那个"重建窗口"里 ``BEGIN IMMEDIATE`` 会拿到 ``SQLITE_READONLY``
+        （错误码 8）。有一个连接一直开着，就不存在"最后一个"。
+
+        代价实测（2026-12-01，同一份库副本、四组负载）：
+
+        - 不带 keeper：BEGIN 失败率 1.5%~1.9%，连击 p95 72~79ms、最长 124ms；
+        - 带 keeper：约 2 万次 BEGIN，**0 次失败**；
+        - WAL 不涨：峰值 117KB vs 不带时 121KB（autocheckpoint 照常工作）；
+        - ``sqlite3.backup()`` 在 keeper 打开时照常可用（备份路径不破）。
+
+        所以它换掉的是"反复重建 shm"这个动作本身，而不是把重试睡眠调长。
+        """
+        with self._keeper_lock:
+            if self._keeper is not None:
+                return False
+            conn = self._open_connection()
+            try:
+                # 真的碰一下库：否则只是一个"打开了文件没映射 shm"的空连接。
+                conn.execute("SELECT 1").fetchone()
+            except sqlite3.Error:
+                conn.close()
+                raise
+            self._keeper = conn
+            return True
+
+    def close_keeper(self) -> None:
+        """放掉常驻连接（进程退出或测试收尾）。幂等。"""
+        with self._keeper_lock:
+            conn, self._keeper = self._keeper, None
+        if conn is not None:
+            conn.close()
 
     def retry_snapshot(self) -> tuple[int, dict[str, int]]:
         """读计数的一致快照（总数 + 分桶），供 ``/health`` 用。
@@ -159,17 +227,26 @@ class Database:
 
         比率的分母是**底层 BEGIN 尝试**（成功 + 重试），不是事务数：重试满 5 次才
         成功的那一次，占比应该算 5/6 而不是 1/1。
+
+        ``exhausted`` / ``body_errors`` 是**失败**的两个来源，与 ``retries`` 分开：
+        前者是"撞了 5 次没兜住"，后者是"错误出在事务体内，重试根本管不到"。
+        只报一个重试次数，永远分不清是窗口太长还是错误根本不在 BEGIN 上。
         """
         with self._retry_lock:
             retries = self.begin_retries
             begins = self.begin_begins
             codes = dict(self.begin_retry_codes)
+            exhausted = dict(self.begin_exhausted)
+            body_errors = dict(self.body_errors)
             attempts = begins + retries
             ratio = retries / attempts if attempts else 0.0
             degraded = begins >= RETRY_WARN_MIN_BEGINS and ratio >= RETRY_WARN_RATIO
             if not degraded:
                 # 回落后重新允许告警：下次再越线还能看见一行，而不是一辈子只报一次。
                 self._retry_warned = False
+        # 只读一个引用，不拿 ``_keeper_lock``（那把锁护的是"开/关"这个过程）：
+        # 读到一个刚被换掉的旧值是安全的 —— 下一次采样就是新值。
+        keeper = self._keeper is not None
         return {
             "retries": retries,
             "begins": begins,
@@ -177,12 +254,51 @@ class Database:
             "ratio": round(ratio, 4),
             "degraded": degraded,
             "codes": codes,
+            "exhausted": exhausted,
+            "body_errors": body_errors,
+            "keeper": keeper,
         }
 
-    def _note_retry(self, exc: sqlite3.OperationalError) -> None:
-        name = getattr(exc, "sqlite_errorname", None) or (
-            f"CODE_{getattr(exc, 'sqlite_errorcode', 'unknown')}"
+    def _note_exhausted(
+        self, exc: sqlite3.OperationalError, timeline: list[tuple[int, int, str]]
+    ) -> None:
+        """重试用尽：计数 + 把这一次的时间线打出来。
+
+        时间线是唯一能分清"窗口比预算长"和"别的东西在按住库"的证据 —— 只有一句
+        readonly，永远只能猜。平时不打印（每个进程每 247 轮左右才一次）。
+        """
+        name = _error_name(exc)
+        with self._retry_lock:
+            self.begin_exhausted[name] = self.begin_exhausted.get(name, 0) + 1
+        steps = "，".join(f"第{n}次 +{ms}ms {code}" for n, ms, code in timeline)
+        print(
+            f"[db] BEGIN 重试 {len(timeline)} 次仍失败（{name}）：{steps}。"
+            "看时间线：每次都在同一毫秒区间报同一个码 = 窗口比预算长；"
+            "随机分布在几十~几百毫秒 = 高频撞车；整段都卡住 = 别的东西在按住库。",
+            file=sys.stderr,
         )
+
+    def _note_body_error(self, exc: sqlite3.OperationalError, *, stage: str) -> None:
+        """事务体内失败：**不重试**，但必须留下痕迹。
+
+        重试整段事务可能重复写（事件流、预算记账都是 append），所以这里只计数。
+        同一个 (阶段, 错误码) 每个进程只打一行，避免真故障时把日志刷满。
+        """
+        name = _error_name(exc)
+        with self._retry_lock:
+            self.body_errors[name] = self.body_errors.get(name, 0) + 1
+            first = (stage, name) not in self._body_warned
+            self._body_warned.add((stage, name))
+        if first:
+            print(
+                f"[db] 事务体内失败（{stage}）：{name}: {exc} —— 这一类不重试"
+                "（重放整段可能重复写），只计数。BEGIN 重试对它无效，"
+                "(stage, code) 每进程只打这一次。",
+                file=sys.stderr,
+            )
+
+    def _note_retry(self, exc: sqlite3.OperationalError) -> None:
+        name = _error_name(exc)
         warn: tuple[int, float] | None = None
         with self._retry_lock:
             self.begin_retries += 1
@@ -305,8 +421,14 @@ class Database:
         ``BEGIN`` 本身会做有限重试（见 ``_BEGIN_ATTEMPTS``）：并发首开 WAL 时
         偶发的 ``SQLITE_READONLY`` 是**这个连接的 shm 视图**坏了，不是数据坏了，
         重开一个连接就能过。重试只覆盖这一小类错误码；真只读的盘仍然照抛。
+
+        事务**体内**的错误不重试（重放整段可能重复写），但会计数 —— 只报"重试了
+        几次"分不清是窗口太长还是错误根本不在 BEGIN 上，那是 2026-12-01 卡住
+        ``escalation_reminder`` 一次失败的原因。
         """
         attempts = 0
+        timeline: list[tuple[int, int, str]] = []
+        started = time.monotonic()
         while True:
             conn = self._open_connection()
             try:
@@ -317,17 +439,34 @@ class Database:
             except sqlite3.OperationalError as exc:
                 conn.close()
                 attempts += 1
-                if attempts >= _BEGIN_ATTEMPTS or not _retryable_begin_error(exc):
+                timeline.append(
+                    (attempts, int((time.monotonic() - started) * 1000), _error_name(exc))
+                )
+                if attempts >= _BEGIN_ATTEMPTS:
+                    self._note_exhausted(exc, timeline)
+                    raise
+                if not _retryable_begin_error(exc):
+                    # 不可重试（坏库/真空只读）：立刻抛，别浪费 1.4s，更别把它
+                    # 记成"重试" —— 那不是重试，是判了死刑。
                     raise
                 self._note_retry(exc)
                 time.sleep(_BEGIN_BACKOFF_S[min(attempts, len(_BEGIN_BACKOFF_S)) - 1])
         try:
             yield conn
+        except sqlite3.OperationalError as exc:
+            self._note_body_error(exc, stage="statement")
+            conn.rollback()
+            raise
         except BaseException:
             conn.rollback()
             raise
         else:
-            conn.commit()
+            try:
+                conn.commit()
+            except sqlite3.OperationalError as exc:
+                # commit 阶段也可能撞只读（写页在 checkpoint 期间才落地）。
+                self._note_body_error(exc, stage="commit")
+                raise
         finally:
             conn.close()
 

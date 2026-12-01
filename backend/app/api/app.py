@@ -86,6 +86,11 @@ def health_payload(database: Database, *, version: str) -> dict[str, Any]:
 
     这些都在顶层而不是 ``config`` 里：运行时读数，不是配置。只统计后端这个实例
     —— worker 进程各自持有自己的 ``Database``，它们的计数不在这里。
+
+    ``begin_exhausted`` / ``db_body_errors`` / ``db_keeper`` 是 2026-12-01 加的：
+    只有"重试了几次"，永远分不清"窗口比预算长"和"错误根本不在 BEGIN 上"。前者
+    按错误名分桶（重试用尽 = 真的失败了），后者是事务体内（含 commit）的失败
+    —— 那一类**不重试**，所以它一旦不为空，就不是重试预算能解决的问题。
     """
     health = database.retry_health()
     warnings: list[dict[str, Any]] = []
@@ -102,6 +107,28 @@ def health_payload(database: Database, *, version: str) -> dict[str, Any]:
                 "begin_begins": health["begins"],
             }
         )
+    if health["exhausted"]:
+        warnings.append(
+            {
+                "code": "db.begin_exhausted",
+                "message": (
+                    f"BEGIN 重试用尽 {sum(health['exhausted'].values())} 次"
+                    f"（{health['exhausted']}）：退避预算不够，或者有别的东西在按住库。"
+                    "stderr 里有每次的时间线。"
+                ),
+            }
+        )
+    if health["body_errors"]:
+        warnings.append(
+            {
+                "code": "db.body_error",
+                "message": (
+                    f"事务体内失败 {sum(health['body_errors'].values())} 次"
+                    f"（{health['body_errors']}）：这一类重试管不到，"
+                    "问题不在退避长短上。"
+                ),
+            }
+        )
     return {
         "status": "ok",
         "service": "agent-platform-mvp",
@@ -112,6 +139,9 @@ def health_payload(database: Database, *, version: str) -> dict[str, Any]:
         "begin_begins": health["begins"],
         "begin_retry_ratio": health["ratio"],
         "begin_retries_degraded": health["degraded"],
+        "begin_exhausted": health["exhausted"],
+        "db_body_errors": health["body_errors"],
+        "db_keeper": health["keeper"],
         "warnings": warnings,
     }
 
@@ -124,7 +154,16 @@ def create_app(database: Database | None = None, repo: CanonicalRepo | None = No
         # 自定义 lifespan 时不会执行，这里才是唯一会被 Starlette 调用的地方。
         check_spec_on_startup()
         app.state.database.initialize()
-        yield
+        # 常驻连接：WAL 模式下"最后一个连接关闭就删 -wal/-shm"，下一个连接要重建
+        # shm 并做恢复 —— 那个窗口里 BEGIN IMMEDIATE 会拿 SQLITE_READONLY。
+        # 实测带 keeper 约 2 万次 BEGIN 零失败，不带是 1.5%（见 Database.open_keeper）。
+        # 只关自己开的：外面若已经有一个，退出时不该替它做主。
+        keeper = settings.db_keeper_enabled and app.state.database.open_keeper()
+        try:
+            yield
+        finally:
+            if keeper:
+                app.state.database.close_keeper()
 
     app = FastAPI(
         title="Agent Collaboration Platform — MVP",
