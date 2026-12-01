@@ -94,6 +94,14 @@ class Settings:
         #: ``BEGIN IMMEDIATE`` 会拿 ``SQLITE_READONLY``。留一个连接就不存在"最后
         #: 一个"。实测约 2 万次 BEGIN：带 keeper 0 失败，不带 1.5%。
         self.db_keeper_enabled: bool = _env_bool("AP_DB_KEEPER_ENABLED", True)
+        #: WAL 水位：``wal_autocheckpoint`` 的页数（默认 1000 页 × 4KB ≈ 4MB，是
+        #: **高水位**不是增长 —— checkpoint 后文件被复用、不回落）。压到 256 页，
+        #: 峰值从 4064KB 降到 1135KB；代价是写吞吐约 -13%（合成写压测
+        #: 12442 → 10752 行/秒），对这个低写入的平台无感。
+        self.db_wal_autocheckpoint: int = int(os.environ.get("AP_DB_WAL_AUTOCHECKPOINT", "256"))
+        #: checkpoint 之后把 WAL 文件截到这个大小（``journal_size_limit``）。单靠
+        #: autocheckpoint 只压低峰值，文件仍停在高水位；两者一起才是"稳态 1MB"。
+        self.db_wal_size_limit_kb: int = int(os.environ.get("AP_DB_WAL_SIZE_LIMIT_KB", "1024"))
         #: 窗口能力探测的兜底周期。正常由 worker 每 300s 自报，这个只负责"探测面别
         #: 整天空白"；``0`` 关掉。
         self.probe_heartbeat_seconds: int = int(

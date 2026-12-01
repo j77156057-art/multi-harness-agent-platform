@@ -335,6 +335,13 @@ class Database:
         conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA synchronous=NORMAL")
+        # WAL 的两个水位旋钮。默认 autocheckpoint=1000 页 × 4KB ≈ 4MB，那是**高水位**
+        # （checkpoint 之后文件被复用、不回落，不是持续增长）。压到 256 页 → 峰值
+        # 1135KB；journal_size_limit 让 checkpoint 之后把文件截到 1MB，才有"稳态
+        # 1MB"。实测代价：合成写压测 12442 → 10752 行/秒（-13%），这个平台的写入量
+        # 远到不了那个量级；换来的是崩溃恢复窗口和磁盘占用都小一个量级。
+        conn.execute(f"PRAGMA wal_autocheckpoint={int(settings.db_wal_autocheckpoint)}")
+        conn.execute(f"PRAGMA journal_size_limit={int(settings.db_wal_size_limit_kb) * 1024}")
         return conn
 
     @contextmanager

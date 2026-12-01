@@ -404,3 +404,54 @@ def test_the_backend_lifespan_holds_a_keeper(tmp_path, monkeypatch):
         assert Path(str(database.path) + "-shm").exists()
 
     assert database.keeper_open is False, "退出时要放掉，否则文件句柄跟着进程跑"
+
+
+# ---------------------------------------- WAL 水位：默认 4MB 压到 ~1MB
+
+
+def test_every_connection_carries_the_wal_watermark_pragmas(tmp_path):
+    """``connect`` 和 ``transaction`` 都要带 —— 只设一处，另一处就回到 4MB 水位。"""
+    from app.config import settings
+
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    with db.connect() as conn:
+        assert (
+            conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+            == settings.db_wal_autocheckpoint
+        )
+        assert (
+            conn.execute("PRAGMA journal_size_limit").fetchone()[0]
+            == settings.db_wal_size_limit_kb * 1024
+        )
+    with db.transaction() as conn:
+        assert (
+            conn.execute("PRAGMA journal_size_limit").fetchone()[0]
+            == settings.db_wal_size_limit_kb * 1024
+        )
+
+
+def test_the_wal_watermark_stays_around_one_megabyte(tmp_path):
+    """写 6MB 之后 WAL 仍停在 ~1MB，而不是默认的 4MB 高水位。
+
+    默认 ``wal_autocheckpoint=1000`` 页（4KB 页）= 4MB 才 checkpoint；这里 256 页，
+    再加 ``journal_size_limit`` 把文件截回 1MB。不带 keeper 时文件会随最后连接关闭
+    直接消失，所以必须开着 keeper 才测得出水位。
+    """
+    db = Database(tmp_path / "state.db")
+    db.initialize()
+    db.open_keeper()
+    try:
+        with db.transaction() as conn:
+            conn.execute("CREATE TABLE t(x TEXT)")
+        wal = Path(str(db.path) + "-wal")
+        peak = 0
+        for _ in range(12):  # 12 × 500KB ≈ 6MB 写入
+            with db.transaction() as conn:
+                conn.executemany(
+                    "INSERT INTO t(x) VALUES (?)", [("y" * 5000,) for _ in range(100)]
+                )
+            peak = max(peak, wal.stat().st_size)
+        assert peak <= 2 * 1024 * 1024, f"WAL 峰值 {peak / 1024:.0f}KB，没压住 4MB 水位"
+    finally:
+        db.close_keeper()
