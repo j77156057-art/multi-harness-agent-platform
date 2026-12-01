@@ -448,9 +448,7 @@ def test_the_wal_watermark_stays_around_one_megabyte(tmp_path):
         peak = 0
         for _ in range(12):  # 12 × 500KB ≈ 6MB 写入
             with db.transaction() as conn:
-                conn.executemany(
-                    "INSERT INTO t(x) VALUES (?)", [("y" * 5000,) for _ in range(100)]
-                )
+                conn.executemany("INSERT INTO t(x) VALUES (?)", [("y" * 5000,) for _ in range(100)])
             peak = max(peak, wal.stat().st_size)
         assert peak <= 2 * 1024 * 1024, f"WAL 峰值 {peak / 1024:.0f}KB，没压住 4MB 水位"
     finally:
