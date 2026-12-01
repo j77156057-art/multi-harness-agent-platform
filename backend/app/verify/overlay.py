@@ -11,13 +11,14 @@ into a new one.
 
 from __future__ import annotations
 
+import sys
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from app.config import settings
 from app.git.repo import CanonicalRepo, run_git
-from app.git.worktree import _force_rmtree
+from app.git.worktree import WorktreeReclaimError, _force_rmtree
 
 
 class OverlayError(RuntimeError):
@@ -98,8 +99,21 @@ class OverlayManager:
         return rows
 
     def recycle(self, overlay: Overlay) -> None:
-        if overlay.path.exists():
-            run_git("worktree", "prune", cwd=overlay.path, check=False)
-            _force_rmtree(overlay.path)
-        if overlay.gitdir.exists():
-            _force_rmtree(overlay.gitdir)
+        """删掉临时工作树；删不掉就留一行话，别把 verify 任务炸掉。
+
+        ``_force_rmtree`` 现在删失败会抛（2026-12-01：原来 ``ignore_errors=True``
+        把 WinError 32 吞了，于是"归档成功、目录还在"）。但 overlay 是**临时**
+        校验目录，失败不值得让整个校验失败 —— 何况它被调用于 ``__exit__``，在那里
+        抛异常还会盖掉 with 块里真正的错误。
+
+        兜底是现成的：overlay 在 ``data/fw/`` 下，那个根在孤儿扫描的白名单里，
+        下一轮 sweep 会把它当孤儿 bundle 一遍再清理。所以这里只留一句话。
+        """
+        try:
+            if overlay.path.exists():
+                run_git("worktree", "prune", cwd=overlay.path, check=False)
+                _force_rmtree(overlay.path)
+            if overlay.gitdir.exists():
+                _force_rmtree(overlay.gitdir)
+        except WorktreeReclaimError as exc:
+            print(f"[overlay] 临时工作树没删干净，留给下一轮孤儿扫描：{exc}", file=sys.stderr)

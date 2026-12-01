@@ -68,6 +68,20 @@ class WorktreeIsolationError(WorktreeError):
     """Two attempts would share a writable directory."""
 
 
+class WorktreeReclaimError(WorktreeError):
+    """归档成立，但目录没能删掉。
+
+    2026-12-01 现场：``_force_rmtree`` 用 ``shutil.rmtree(ignore_errors=True)``，
+    WinError 32（文件被另一个进程打开）被静默吞掉 —— DB 写 ``archived``、目录还
+    躺在盘上，日志里一个字都没有。下一轮孤儿扫描把它的**子目录**当成工作树
+    （见 ``_worktree_candidates_in`` 当时的启发式）打包删掉，才在日志里露出来。
+
+    这个异常只表达「盘上还有东西」，不表示归档失败：bundle 已经校验过、artifact
+    已经落库。调用方（``sweep_worktree_recycle``）把它记成 skipped 报给人，下一轮
+    会以孤儿身份再报告一次 —— 不会被静默重试成"成功"。
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class Worktree:
     workspace_id: str
@@ -93,7 +107,7 @@ def short_id(attempt_id: str, *, length: int = 4) -> str:
 
 
 def _force_rmtree(path: Path) -> None:
-    """Remove a git directory on Windows and POSIX.
+    """Remove a git directory on Windows and POSIX, or say why it is still there.
 
     Git writes object files and object directories read-only. On Windows
     ``shutil.rmtree`` silently skips read-only files; on POSIX a directory
@@ -101,7 +115,29 @@ def _force_rmtree(path: Path) -> None:
     the write bit (``S_IWRITE``) strips traverse on POSIX and leaves the tree
     behind under ``ignore_errors=True``. Give files read+write and directories
     full owner permission instead -- enough to unlink on both platforms.
+
+    删除**不再静默失败**：``ignore_errors=True`` 会把 WinError 32（文件被占用）
+    吞掉，于是"已归档"和"真回收"永久对不上，残留目录还会在下一轮被孤儿扫描
+    误当成工作树。删不掉就抛 :class:`WorktreeReclaimError`，让 sweep 记成
+    skipped 报给人。
     """
+    if not path.exists():
+        return
+    _clear_readonly(path)
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        # 并发方刚好删掉了：目标已经没了，就不算失败。
+        if not path.exists():
+            return
+        raise WorktreeReclaimError(f"删不掉 {path}：{exc}") from exc
+    if path.exists():
+        # rmtree 正常返回但目录还在（部分平台/挂载点会这样），同样不能当成功。
+        raise WorktreeReclaimError(f"rmtree 返回成功但 {path} 还在盘上")
+
+
+def _clear_readonly(path: Path) -> None:
+    """把整棵树改成可写，好让 ``rmtree`` 能真的 unlink。"""
     with contextlib.suppress(OSError):
         os.chmod(path, 0o700)
     for root, dirs, files in os.walk(path, topdown=False):
@@ -111,7 +147,6 @@ def _force_rmtree(path: Path) -> None:
         for name in dirs:
             with contextlib.suppress(OSError):
                 os.chmod(os.path.join(root, name), 0o700)
-    shutil.rmtree(path, ignore_errors=True)
 
 
 #: 归档脏工作时必须挡住的敏感文件。07 现场：worktree 里留着成员自己造的
@@ -540,11 +575,21 @@ class WorktreeManager:
                 )
 
         gitdir = path.parent / f"{path.name}.git"
-        if path.exists():
-            run_git("worktree", "prune", cwd=path, check=False)
-            _force_rmtree(path)
-        if gitdir.exists():
-            _force_rmtree(gitdir)
+        try:
+            if path.exists():
+                run_git("worktree", "prune", cwd=path, check=False)
+                _force_rmtree(path)
+            if gitdir.exists():
+                _force_rmtree(gitdir)
+        except WorktreeReclaimError as exc:
+            # 归档这一步已经成立（bundle 校验过、artifact 落库、行是 archived），
+            # 失败的是"删目录"。把这句话说清楚，否则人看到 skipped 会以为归档
+            # 没做成、去翻 bundle。行保持 archived：这条活不会再被本 sweep 选中
+            # （它只查 status='active'），残留会由孤儿扫描以 no_git_metadata 上报。
+            raise WorktreeReclaimError(
+                f"{attempt_id} 归档已完成（bundle 已校验、artifact 已落库），"
+                f"但目录没删干净：{exc}。需要人工清一次，否则每轮都会作为孤儿报告。"
+            ) from exc
         return ArchiveResult(
             attempt_id=attempt_id, bundle=bundle, patch=patch, size_bytes=bundle.stat().st_size
         )

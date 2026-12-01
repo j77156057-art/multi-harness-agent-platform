@@ -10,6 +10,7 @@ the archive only packed committed branches.
 from __future__ import annotations
 
 import json
+import os
 import tarfile
 import threading
 from datetime import UTC, datetime, timedelta
@@ -26,6 +27,8 @@ from app.git.repo import run_git
 from app.git.worktree import (
     WorktreeArchiveVerificationError,
     WorktreeManager,
+    WorktreeReclaimError,
+    _force_rmtree,
     worktree_capacity,
 )
 from app.scheduler import sweep_resources, sweep_worktree_recycle
@@ -513,3 +516,173 @@ def test_empty_orphan_inside_the_allowlist_is_still_cleaned(tmp_path, monkeypatc
 
     assert report.detail["orphans_removed"] == [str(stray)]
     assert not stray.exists()
+
+
+# ------------------------------------------------ 2026-12-01：删除失败不再静默
+
+
+def test_reclaim_failure_raises_instead_of_being_swallowed(tmp_path, monkeypatch):
+    """删不掉就说出来。
+
+    原来是 ``shutil.rmtree(ignore_errors=True)``：WinError 32（文件被占用）被吞掉，
+    调用方以为删干净了。那天四个残留目录都是这么"归档成功、目录还在"的。
+    """
+    tree = tmp_path / "tree"
+    (tree / "inner").mkdir(parents=True)
+    (tree / "inner" / "receipts.py").write_text("x = 1\n", encoding="utf-8")
+
+    def refuse(path, *args, **kwargs):
+        raise PermissionError(32, "另一个进程正在使用此文件")
+
+    monkeypatch.setattr("app.git.worktree.shutil.rmtree", refuse)
+
+    with pytest.raises(WorktreeReclaimError) as excinfo:
+        _force_rmtree(tree)
+
+    assert "删不掉" in str(excinfo.value)
+    assert tree.exists(), "失败时目录必须原样留着"
+
+
+def test_a_silent_partial_delete_is_also_a_failure(tmp_path, monkeypatch):
+    """rmtree 正常返回、目录却还在（挂载点/占用），同样不能当成功。"""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "f.txt").write_text("x\n", encoding="utf-8")
+    monkeypatch.setattr("app.git.worktree.shutil.rmtree", lambda *a, **k: None)
+
+    with pytest.raises(WorktreeReclaimError, match="还在盘上"):
+        _force_rmtree(tree)
+
+
+def test_reclaim_failure_reports_archive_done_and_keeps_the_row_archived(tmp_path, monkeypatch):
+    """归档成立、删除失败：报 skipped 且说清"归档已完成"，行仍是 archived。
+
+    这不是归档失败 —— bundle 已校验、artifact 已落库。把它说成归档失败，人会去
+    翻一个其实完好的 bundle。
+    """
+    _archive_root(tmp_path, monkeypatch)
+    fixture = make_fixture(tmp_path)
+    item = seed_and_claim(fixture)
+    worktree = provision(fixture, task_id="T-1", attempt_id=item.attempt_id)
+    with fixture.database.transaction() as conn:
+        conn.execute("UPDATE tasks SET status = 'cancelled' WHERE task_id = 'T-1'")
+    monkeypatch.setattr(
+        "app.git.worktree.shutil.rmtree",
+        lambda *a, **k: (_ for _ in ()).throw(PermissionError(32, "in use")),
+    )
+
+    report = sweep_worktree_recycle(
+        fixture.database, datetime.now(UTC), repo=fixture.repo, root=fixture.manager.root
+    )
+
+    assert report.detail["recycled"] == []
+    skipped = report.detail["skipped"]
+    assert len(skipped) == 1
+    assert skipped[0]["attempt_id"] == item.attempt_id
+    assert "归档已完成" in skipped[0]["reason"], "别让人以为 bundle 坏了"
+    assert "删不掉" in skipped[0]["reason"]
+    assert worktree.path.exists()
+    status = fixture.database.read(
+        "SELECT status FROM workspaces WHERE attempt_id = ?", (item.attempt_id,)
+    )[0]["status"]
+    assert status == "archived", "证据是真的，行不该回滚成 active 再重试打包"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 才拒删被占用的文件")
+def test_a_file_held_open_by_another_process_is_reported(tmp_path):
+    """真实现场：另一个进程开着 `receipts.py`，Windows 直接拒删。"""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    held = tree / "receipts.py"
+    held.write_text("x = 1\n", encoding="utf-8")
+
+    with held.open("r", encoding="utf-8"):
+        with pytest.raises(WorktreeReclaimError):
+            _force_rmtree(tree)
+        assert tree.exists()
+
+    _force_rmtree(tree)  # 关掉之后就该删得掉
+    assert not tree.exists()
+
+
+# ------------------------------------------------ 2026-12-01：子目录不是工作树
+
+
+def test_a_half_deleted_worktree_never_gets_its_subdirectories_deleted(tmp_path, monkeypatch):
+    """`wt/<group>/<id>/` 里的 `backend/` 不是工作树。
+
+    现场：`wt/20e6` 的 `.git` 在上一轮被删掉（rmtree 失败留的半删现场），孤儿扫描
+    把它当"分组目录"展开一层，`backend/`、`scripts/`、`verify/` 被当成工作树打包删除。
+    """
+    _archive_root(tmp_path, monkeypatch)
+    fixture = make_fixture(tmp_path)
+    live = seed_and_claim(fixture, task_id="T-1")
+    real = provision(fixture, task_id="T-1", attempt_id=live.attempt_id)
+    with fixture.database.transaction() as conn:
+        conn.execute("DELETE FROM workspaces WHERE attempt_id = ?", (live.attempt_id,))
+
+    group = fixture.manager.root / "g1"
+    half = group / "20e6"
+    (half / "backend").mkdir(parents=True)
+    (half / "backend" / "app.py").write_text("print(1)\n", encoding="utf-8")
+    (half / "scripts").mkdir()
+    (half / "scripts" / "verify.py").write_text("print(2)\n", encoding="utf-8")
+    # 半删现场：工作树被删了一半（`.git` 文件已经没了），git 目录还躺在旁边。
+    run_git("init", "--bare", str(group / "20e6.git"))
+
+    report = sweep_worktree_recycle(
+        fixture.database, datetime.now(UTC), repo=fixture.repo, root=fixture.manager.root
+    )
+
+    # 真工作树照常回收 —— 修的是"不碰不是工作树的东西"，不是关掉回收。
+    assert report.detail["orphans_removed"] == [str(real.path)]
+    assert not real.path.exists()
+    # 那三个子目录一个都不许动。
+    assert (half / "backend" / "app.py").exists()
+    assert (half / "scripts" / "verify.py").exists()
+    kept = {entry["path"]: entry["reason"] for entry in report.detail["orphans_kept"]}
+    # 只报「被删了一半的那棵树」本身，一次就够：展开只到一层，钻进子目录逐条报
+    # 只会让一份现场变成三条噪音。
+    assert list(kept) == [str(half)]
+    assert kept[str(half)].startswith("no_worktree_metadata")
+    # git 目录是工作树的兄弟，不是"没元数据的目录"，不该被报。
+    assert str(group / "20e6.git") not in kept
+    assert not list((tmp_path / "data" / "archives" / "orphans").glob("*backend*"))
+
+
+def test_an_empty_group_directory_is_not_noise(tmp_path, monkeypatch):
+    """还没派过活的分组目录（空的）不该每轮报一条。"""
+    _archive_root(tmp_path, monkeypatch)
+    fixture = make_fixture(tmp_path)
+    (fixture.manager.root / "empty-group").mkdir(parents=True)
+
+    report = sweep_worktree_recycle(
+        fixture.database, datetime.now(UTC), repo=fixture.repo, root=fixture.manager.root
+    )
+
+    assert report.detail["orphans_kept"] == []
+    assert report.detail["orphans_removed"] == []
+
+
+def test_a_git_directory_without_its_worktree_is_reported_not_deleted(tmp_path, monkeypatch):
+    """`<id>.git` 还在、`<id>` 不在了：报一条，别删。
+
+    "删工作树成功、删 git 目录失败"就是这个状态，而 git 目录里放的是 pack/objects
+    —— 真正的提交在里面。以前它既不在 ``recycled`` 也不在 ``kept`` 里，静默留在
+    盘上；这和 ``ignore_errors`` 吞掉删除失败是同一类毛病。
+    """
+    _archive_root(tmp_path, monkeypatch)
+    fixture = make_fixture(tmp_path)
+    group = fixture.manager.root / "g1"
+    group.mkdir(parents=True)
+    gitdir = group / "aaaa.git"
+    run_git("init", "--bare", str(gitdir))
+
+    report = sweep_worktree_recycle(
+        fixture.database, datetime.now(UTC), repo=fixture.repo, root=fixture.manager.root
+    )
+
+    assert report.detail["orphans_removed"] == []
+    assert gitdir.exists(), "git 目录里有提交对象，不许删"
+    kept = {entry["path"]: entry["reason"] for entry in report.detail["orphans_kept"]}
+    assert kept[str(gitdir)].startswith("orphan_gitdir")

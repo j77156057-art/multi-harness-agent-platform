@@ -1550,25 +1550,104 @@ def _orphan_roots(database: Database) -> list[Path]:
     return roots
 
 
-def _worktree_candidates_in(root: Path, active: set[str]) -> list[Path]:
+def _is_worktree_dir(path: Path) -> bool:
+    """工作树的标志：目录里自带 ``.git``（文件或目录都算）。
+
+    ``git worktree add`` 在子工作树里写的是 `.git` **文件**（指向 `…/<id>.git`），
+    普通仓库里是 `.git` **目录**。两种都认：``Path.exists()`` 对文件和目录都为真。
+    """
+    return path.is_dir() and not path.is_symlink() and (path / ".git").exists()
+
+
+def _owned(path: Path, active: set[str]) -> bool:
+    return os.path.normcase(os.path.abspath(str(path))) in active
+
+
+def _has_content(path: Path) -> bool:
+    """非空（文件也算内容；读不了就当有内容，宁可报告不要动）。"""
+    if not path.is_dir():
+        return True
+    try:
+        return any(True for _ in path.iterdir())
+    except OSError:
+        return True
+
+
+#: 没有 `.git` 的目录不删、只报。措辞写进 reason 里，``orphans_kept`` 是给人看的。
+_NO_WORKTREE_METADATA = "no_worktree_metadata（没有 .git，不是工作树，不动它）"
+#: 只剩 git 目录、工作树已经不在了。里面是提交对象，删了就是删证据 —— 只报不删。
+_ORPHAN_GITDIR = "orphan_gitdir（工作树不在了，只剩 git 目录；里面是提交对象，不动它）"
+
+
+def _orphan_gitdir_note(gitdir: Path) -> dict[str, str] | None:
+    """``<id>.git`` 还在、``<id>`` 不在了：报一条，不删。
+
+    "删工作树成功、删 git 目录失败"就是这个状态，而 git 目录里放的是 pack/objects
+    —— 真正的提交在里面。不报的话它会永远躺在盘上没人知道，和 ``ignore_errors``
+    吞掉删除失败是同一类毛病：看不见的残留。
+    """
+    base = gitdir.name[: -len(".git")]
+    if not base or (gitdir.parent / base).exists() or not _has_content(gitdir):
+        return None
+    return {"path": str(gitdir), "reason": _ORPHAN_GITDIR}
+
+
+def _worktree_candidates_in(
+    root: Path, active: set[str]
+) -> tuple[list[Path], list[dict[str, str]]]:
     """根目录下的**工作树**，展开一层"按项目分组"的目录。
 
     工作树从 2026-11-26 起放进 `wt/<group>/<id>`。分组目录自己没有 `.git`，
     不展开的话它会以 "git status failed" 的身份被当成孤儿报一轮 —— 而真正的
     残留（下一层）永远清不到。
+
+    **只认带 `.git` 的目录**。2026-12-01 现场：`wt/20e6` 的 `.git` 在上一轮
+    被删掉（rmtree 失败留下的半删现场），于是它被当成"分组目录"展开一层，子目录
+    `backend/`、`scripts/`、`verify/` 被当成工作树打包删除。代码本身没丢（删前
+    都 bundle 了），但那三个 bundle 各 23MB，且语义完全是错的：工作树内部的
+    `backend/` 不是工作树。
+
+    展开一层时同样只收带 `.git` 的子目录；剩下**有内容**的报成
+    ``no_worktree_metadata`` 交给人 —— 那是"删了一半"的现场，删或留由人决定。
+    空的（例如还没派过活的分组目录）什么都不说，免得每轮刷一遍噪音。
+
+    第二个返回值是**只报不动**的清单：没元数据的目录、以及只剩 git 目录的残留。
     """
     out: list[Path] = []
+    unknown: list[dict[str, str]] = []
     for entry in sorted(root.iterdir()):
-        if not entry.is_dir() or entry.is_symlink() or entry.name.endswith(".git"):
+        if not entry.is_dir() or entry.is_symlink():
             continue
-        owned = os.path.normcase(os.path.abspath(str(entry))) in active
-        if not owned and not (entry / ".git").exists():
-            for sub in sorted(entry.iterdir()):
-                if sub.is_dir() and not sub.is_symlink() and not sub.name.endswith(".git"):
-                    out.append(sub)
+        if entry.name.endswith(".git"):
+            note = _orphan_gitdir_note(entry)
+            if note is not None:
+                unknown.append(note)
             continue
-        out.append(entry)
-    return out
+        if _is_worktree_dir(entry):
+            if not _owned(entry, active):
+                out.append(entry)
+            continue
+        try:
+            children = sorted(entry.iterdir())
+        except OSError:
+            unknown.append({"path": str(entry), "reason": "读不了目录，交给人看"})
+            continue
+        trees = [child for child in children if _is_worktree_dir(child)]
+        for tree in trees:
+            if not _owned(tree, active):
+                out.append(tree)
+        for child in children:
+            if child in trees:
+                continue
+            # `xxx.git` 是工作树的 git 目录（兄弟关系，不是工作树本身）。
+            if child.name.endswith(".git"):
+                note = _orphan_gitdir_note(child)
+                if note is not None:
+                    unknown.append(note)
+                continue
+            if _has_content(child):
+                unknown.append({"path": str(child), "reason": _NO_WORKTREE_METADATA})
+    return out, unknown
 
 
 def _recycle_orphan_worktrees(
@@ -1595,7 +1674,10 @@ def _recycle_orphan_worktrees(
     for root in roots:
         if not root.exists() or not root.is_dir():
             continue
-        for child in _worktree_candidates_in(root, active):
+        candidates, unknown = _worktree_candidates_in(root, active)
+        # 不是工作树的东西只报不删：那是"删了一半"的现场，交给人。
+        kept.extend(unknown)
+        for child in candidates:
             if not child.is_dir() or child.is_symlink() or child.name.endswith(".git"):
                 continue
             if os.path.normcase(os.path.abspath(str(child))) in active:
@@ -1647,9 +1729,15 @@ def _recycle_orphan_worktrees(
             # 按 root 拼会算出一个不存在的路径（`wt/<id>.git`），孤儿回收于是
             # 只删目录、把 git 目录留在盘上（测试 test_orphan_… 抓到过）。
             gitdir = child.parent / f"{child.name}.git"
-            _force_rmtree(child)
-            if gitdir.exists() and not gitdir.is_symlink():
-                _force_rmtree(gitdir)
+            try:
+                _force_rmtree(child)
+                if gitdir.exists() and not gitdir.is_symlink():
+                    _force_rmtree(gitdir)
+            except WorktreeError as exc:
+                # 删不掉就叫它一声：以前 ignore_errors=True 会吞掉 WinError 32，
+                # 于是一个目录被"成功回收"过六轮还在盘上。
+                kept.append({"path": str(child), "reason": str(exc)})
+                continue
             removed.append(str(child))
     return removed, kept
 
