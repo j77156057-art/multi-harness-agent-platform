@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from app.db.connection import Database
 from app.git.repo import CanonicalRepo
 from app.scheduler.archive_gc import sweep_archive_gc
+from app.scheduler.archive_prune import sweep_archive_prune
 from app.scheduler.report import SweepReport
 from app.scheduler.sweeps import (
     sweep_aging,
@@ -74,6 +75,9 @@ SWEEPS: tuple[tuple[str, Sweep], ...] = (
     ("worktree_recycle", sweep_worktree_recycle),
     # 孤儿归档的保留期紧跟着回收：它清的就是上一步（以及历史轮次）打出来的那些包。
     ("archive_gc", sweep_archive_gc),
+    # 证据包保留期：默认只报不删（AP_ARCHIVE_PRUNE_ENABLED=0），删的是
+    # abandoned/cancelled 且超龄的 bundle；patch 与 artifacts 行都留着。
+    ("archive_prune", sweep_archive_prune),
     ("human_wait_timeout", sweep_human_wait_timeout),
     ("escalation_reminder", sweep_escalation_reminder),
     # 收口漏账：任务已经终态/停泊，attempt 还开着就真正关掉，状态记

@@ -5,6 +5,7 @@
 """
 
 from app.scheduler.archive_gc import sweep_archive_gc
+from app.scheduler.archive_prune import sweep_archive_prune
 from app.scheduler.report import SweepReport
 from app.scheduler.runner import SWEEPS, run_all_sweeps
 from app.scheduler.sweeps import (
@@ -33,6 +34,7 @@ __all__ = [
     "run_all_sweeps",
     "sweep_aging",
     "sweep_archive_gc",
+    "sweep_archive_prune",
     "sweep_attempt_reconcile",
     "sweep_blocked_sla",
     "sweep_budget",

@@ -110,6 +110,12 @@ class Settings:
         #: `archives/` 根目录证据包的**只读**盘点周期（秒），默认每天一次；``0`` 关掉。
         #: 它只统计不删 —— 那批文件是"这条活干过什么"的唯一凭据，删要人拍板。
         self.archive_report_seconds: int = int(os.environ.get("AP_ARCHIVE_REPORT_SECONDS", "86400"))
+        #: 证据 bundle 的保留期（天）：**只**作用于 abandoned/cancelled，且只删
+        #: ``.bundle``，patch 与 artifacts 行都留着（见 archive_prune）。
+        self.archive_prune_days: int = int(os.environ.get("AP_ARCHIVE_PRUNE_DAYS", "30"))
+        #: 是否真的删。默认 **False**：只报不删，先看一轮"本来会删哪些、多少 MB"，
+        #: 人确认之后再置 1。删证据这件事没有"事后能回滚"。
+        self.archive_prune_enabled: bool = _env_bool("AP_ARCHIVE_PRUNE_ENABLED", False)
         #: 窗口能力探测的兜底周期。正常由 worker 每 300s 自报，这个只负责"探测面别
         #: 整天空白"；``0`` 关掉。
         self.probe_heartbeat_seconds: int = int(
