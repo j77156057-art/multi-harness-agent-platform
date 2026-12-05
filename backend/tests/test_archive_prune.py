@@ -18,7 +18,8 @@ import pytest
 
 from app.config import settings
 from app.db.connection import Database
-from app.scheduler.archive_prune import sweep_archive_prune
+from app.git.repo import run_git
+from app.scheduler.archive_prune import ConversionFailed, convert_bundle, sweep_archive_prune
 from tests.claim_support import make_database, seed_project, seed_task
 
 NOW = datetime(2026, 12, 2, 0, 0, tzinfo=UTC)
@@ -73,6 +74,44 @@ def _bundle(
     return path
 
 
+def _stub_converter(bundle: Path, *, base_commit, status, sha256):
+    """替掉真转换：这里只测"转换成功之后删不删"，git 细节另有测试。"""
+    diff = bundle.with_suffix(".diff")
+    diff.write_text("diff --git a/x b/x\n", encoding="utf-8")
+    log = bundle.with_suffix(".log")
+    log.write_text("deadbeef\tA <a@x>\t2026-12-01 00:00:00 +0000\tmsg\n", encoding="utf-8")
+    return {
+        "kind": "converted",
+        "outputs": [str(diff), str(log)],
+        "tip": "0" * 40,
+        "commits": 1,
+        "diff_bytes": 21,
+    }
+
+
+def _failing_converter(bundle: Path, *, base_commit, status, sha256):
+    raise ConversionFailed("base 不在包里")
+
+
+def _stub_converter(bundle: Path, *, base_commit, status, sha256):
+    """替掉真转换：这里只测"转换成功之后删不删"，git 细节另有测试。"""
+    diff = bundle.with_suffix(".diff")
+    diff.write_text("diff --git a/x b/x\n", encoding="utf-8")
+    log = bundle.with_suffix(".log")
+    log.write_text("deadbeef\tA <a@x>\t2026-12-01 00:00:00 +0000\tmsg\n", encoding="utf-8")
+    return {
+        "kind": "converted",
+        "outputs": [str(diff), str(log)],
+        "tip": "0" * 40,
+        "commits": 1,
+        "diff_bytes": 21,
+    }
+
+
+def _failing_converter(bundle: Path, *, base_commit, status, sha256):
+    raise ConversionFailed("base 不在包里")
+
+
 def test_an_old_abandoned_bundle_is_removed_and_its_patch_survives(tmp_path, monkeypatch):
     database, root = _rig(tmp_path, monkeypatch)
     bundle = _bundle(database, root, task_id="T-1", status="abandoned", days_old=40)
@@ -81,7 +120,7 @@ def test_an_old_abandoned_bundle_is_removed_and_its_patch_survives(tmp_path, mon
     stamp = (NOW - timedelta(days=40)).timestamp()
     os.utime(patch, (stamp, stamp))
 
-    report = sweep_archive_prune(database, NOW)
+    report = sweep_archive_prune(database, NOW, converter=_stub_converter)
 
     assert report.actions == 1
     assert not bundle.exists()
@@ -94,7 +133,7 @@ def test_an_old_cancelled_bundle_is_removed_too(tmp_path, monkeypatch):
     database, root = _rig(tmp_path, monkeypatch)
     bundle = _bundle(database, root, task_id="T-2", status="cancelled", days_old=90)
 
-    assert sweep_archive_prune(database, NOW).actions == 1
+    assert sweep_archive_prune(database, NOW, converter=_stub_converter).actions == 1
     assert not bundle.exists()
 
 
@@ -104,7 +143,7 @@ def test_other_states_are_never_pruned(tmp_path, monkeypatch, status):
     database, root = _rig(tmp_path, monkeypatch)
     bundle = _bundle(database, root, task_id="T-3", status=status, days_old=365)
 
-    report = sweep_archive_prune(database, NOW)
+    report = sweep_archive_prune(database, NOW, converter=_stub_converter)
 
     assert report.actions == 0
     assert bundle.exists()
@@ -115,7 +154,7 @@ def test_a_young_bundle_is_outside_the_window(tmp_path, monkeypatch):
     database, root = _rig(tmp_path, monkeypatch)
     bundle = _bundle(database, root, task_id="T-4", status="abandoned", days_old=5)
 
-    assert sweep_archive_prune(database, NOW).actions == 0
+    assert sweep_archive_prune(database, NOW, converter=_stub_converter).actions == 0
     assert bundle.exists()
 
 
@@ -127,7 +166,7 @@ def test_a_bundle_without_an_artifacts_row_is_kept(tmp_path, monkeypatch):
     stamp = (NOW - timedelta(days=400)).timestamp()
     os.utime(path, (stamp, stamp))
 
-    report = sweep_archive_prune(database, NOW)
+    report = sweep_archive_prune(database, NOW, converter=_stub_converter)
 
     assert report.actions == 0
     assert path.exists()
@@ -141,7 +180,7 @@ def test_it_only_reports_when_the_switch_is_off(tmp_path, monkeypatch):
         database, root, task_id="T-5", status="abandoned", days_old=60, size=3 * 1024 * 1024
     )
 
-    report = sweep_archive_prune(database, NOW)
+    report = sweep_archive_prune(database, NOW, converter=_stub_converter)
 
     assert report.actions == 0
     assert bundle.exists()
@@ -157,7 +196,7 @@ def test_dry_run_overrides_the_switch(tmp_path, monkeypatch):
     database, root = _rig(tmp_path, monkeypatch, enabled=True)
     bundle = _bundle(database, root, task_id="T-6", status="cancelled", days_old=60)
 
-    report = sweep_archive_prune(database, NOW, dry_run=True)
+    report = sweep_archive_prune(database, NOW, converter=_stub_converter, dry_run=True)
 
     assert report.actions == 0
     assert bundle.exists()
@@ -177,7 +216,7 @@ def test_it_refuses_when_the_data_dir_is_not_this_databases_home(tmp_path, monke
     stamp = (NOW - timedelta(days=90)).timestamp()
     os.utime(path, (stamp, stamp))
 
-    report = sweep_archive_prune(database, NOW)
+    report = sweep_archive_prune(database, NOW, converter=_stub_converter)
 
     assert report.actions == 0
     assert path.exists()
@@ -190,8 +229,84 @@ def test_a_delete_that_fails_is_reported_not_swallowed(tmp_path, monkeypatch):
     bundle = _bundle(database, root, task_id="T-8", status="abandoned", days_old=60)
 
     with bundle.open("r", encoding="utf-8"):
-        report = sweep_archive_prune(database, NOW)
+        report = sweep_archive_prune(database, NOW, converter=_stub_converter)
+
+    assert report.actions == 0
+    assert bundle.exists(), "删不掉就留着，下一轮再来"
+    reason = report.detail["skipped"][0]["reason"]
+    assert "转换成功但删不掉" in reason, "要分得清是转换失败还是删除失败"
+    assert "WinError 32" in reason
+    assert bundle.with_suffix(".diff").exists(), "转换产物已经落盘，不该白跑一次"
+
+
+# ------------------------------------------------ 真转换：解包、比对 tree、二进制
+
+
+def _repo_with_commit(tmp_path, *, extra_commit: bool) -> tuple[Path, str, str, Path]:
+    work = tmp_path / "repo"
+    run_git("init", "--initial-branch", "main", str(work))
+    run_git("config", "user.email", "t@example.com", cwd=work)
+    run_git("config", "user.name", "t", cwd=work)
+    (work / "a.txt").write_text("one\n", encoding="utf-8")
+    run_git("add", "-A", cwd=work)
+    run_git("commit", "-m", "base", cwd=work)
+    base = run_git("rev-parse", "HEAD", cwd=work).stdout.strip()
+    if extra_commit:
+        (work / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+        (work / "bin.dat").write_bytes(b"\x00\x01\x02\xff")
+        run_git("add", "-A", cwd=work)
+        run_git("commit", "-m", "feat: two", cwd=work)
+    tip = run_git("rev-parse", "HEAD", cwd=work).stdout.strip()
+    bundle = tmp_path / "T-1.a1.bundle"
+    run_git("bundle", "create", str(bundle), "main", cwd=work)
+    return work, base, tip, bundle
+
+
+def test_conversion_reproduces_the_commit_exactly(tmp_path):
+    """校验靠"apply 后 tree == 原 tree"，这里顺带确认二进制文件也被保住。"""
+    _work, base, _tip, bundle = _repo_with_commit(tmp_path, extra_commit=True)
+
+    result = convert_bundle(bundle, base_commit=base, status="abandoned")
+
+    assert result["kind"] == "converted"
+    assert result["commits"] == 1
+    diff = bundle.with_suffix(".diff").read_bytes()
+    assert b"GIT binary patch" in diff, "git diff --binary 必须把二进制带出来"
+    log = bundle.with_suffix(".log").read_text(encoding="utf-8")
+    assert "feat: two" in log, "提交信息要留住"
+    assert result["tip"] in log, "log 里是 base..tip 的提交，tip 自己必须在"
+    assert len(log.strip().splitlines()) == 1
+    assert not bundle.with_suffix(".orphan.json").exists()
+
+
+def test_a_bundle_without_commits_becomes_metadata_only(tmp_path):
+    """tip == base：这个 attempt 什么都没提交，只落一条元数据。"""
+    _work, base, tip, bundle = _repo_with_commit(tmp_path, extra_commit=False)
+    assert base == tip
+
+    result = convert_bundle(bundle, base_commit=base, status="cancelled")
+
+    assert result["kind"] == "no_commits"
+    meta = bundle.with_suffix(".orphan.json")
+    assert meta.exists()
+    assert not bundle.with_suffix(".diff").exists()
+    assert "没有产生任何提交" in meta.read_text(encoding="utf-8")
+
+
+def test_conversion_refuses_when_the_base_is_missing(tmp_path):
+    _work, _base, _tip, bundle = _repo_with_commit(tmp_path, extra_commit=True)
+
+    with pytest.raises(ConversionFailed, match="base 不在包里"):
+        convert_bundle(bundle, base_commit=None, status="abandoned")
+
+
+def test_a_failed_conversion_keeps_the_bundle(tmp_path, monkeypatch):
+    """转换不过就不许删 —— 这是整条链上唯一不能让步的地方。"""
+    database, root = _rig(tmp_path, monkeypatch)
+    bundle = _bundle(database, root, task_id="T-9", status="abandoned", days_old=60)
+
+    report = sweep_archive_prune(database, NOW, converter=_failing_converter)
 
     assert report.actions == 0
     assert bundle.exists()
-    assert "PermissionError" in report.detail["skipped"][0]["reason"]
+    assert "base 不在包里" in report.detail["skipped"][0]["reason"]
