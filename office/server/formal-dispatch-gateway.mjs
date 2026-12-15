@@ -1265,7 +1265,8 @@ export function createFormalGateway(config={}){
       }
       if(req.method==='GET'&&route==='/assistant/runs'){
         // 助手这一轮做了什么（引擎写在服务器本地的 trace，这里读成摘要）。
-        const result=await call('/assistant/runs');
+        // 必须带当前群：trace 目录不按群分文件夹，不带群会把别的项目的助手过程摆过来。
+        const result=await call('/assistant/runs?group_id='+encodeURIComponent(groupId));
         json(res,200,result);return true;
       }
       if(req.method==='GET'&&route==='/assistant/live'){

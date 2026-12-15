@@ -53,7 +53,7 @@ from app.auth.tokens import (
     AuthTokenError,
     TokenInvalid,
     TokenService,
-    hash_token,
+    read_credential_files,
 )
 from app.claim.service import ClaimRequest, ClaimService
 from app.config import settings
@@ -62,7 +62,7 @@ from app.git.publish import PublishProxy
 from app.git.repo import CanonicalRepo
 from app.human.service import HumanOpsService
 from app.lease.service import renew_lease
-from app.ledger.service import LedgerError, MemoryBookService
+from app.ledger.service import LedgerError, MemoryBookService, harness_in_group
 from app.merge.worker import MergeWorker
 from app.plan.consistency import ScopeViolation, goal_scope_violations, goal_scope_warnings
 from app.review_doc import build_document
@@ -3572,11 +3572,9 @@ def _conversation_run_label(kind: str, key: str) -> str:
 # 补的就是这一对动作 —— 列出（给**指纹**，不是凭据）与吊销一条。
 
 
-#: 本机凭据文件的形状：`apt_` + 64 位十六进制。文件名不参与判断 ——
-#: `start-formal.ps1` 里 pi 这个窗口用的是 `data/game-pi.key`，名字与 id 不同。
-_KEY_FILE_BYTES = 200
-
-
+# 本机凭据文件的形状与读取口径统一在 `app.auth.tokens.read_credential_files`：
+# `apt_` + 64 位十六进制，文件名不参与判断 —— `start-formal.ps1` 里 pi 这个窗口
+# 用的是 `data/game-pi.key`，名字与 id 不同。
 def _credential_files() -> dict[str, str]:
     """本机每个 ``.key`` 文件里的凭据指纹 -> 文件名。
 
@@ -3585,21 +3583,10 @@ def _credential_files() -> dict[str, str]:
     界面上"哪条在用"全部落空，正在用的那条也被摆上吊销按钮，一点就把窗口弄下线。
     所以这里读的是**这台机器上还有什么凭据**，再按哈希与窗口的凭据行对上。
     """
-    found: dict[str, str] = {}
-    try:
-        candidates = sorted(settings.data_dir.glob("*.key"))
-    except OSError:
-        return found
-    for path in candidates:
-        try:
-            if path.stat().st_size > _KEY_FILE_BYTES:
-                continue
-            text = path.read_text(encoding="utf-8").strip()
-        except OSError:
-            continue
-        if re.fullmatch(r"apt_[a-f0-9]{64}", text):
-            found[hash_token(text)[:19]] = path.name
-    return found
+    return {
+        fingerprint: path.name
+        for fingerprint, (path, _token) in read_credential_files(settings.data_dir).items()
+    }
 
 
 @management.get("/harnesses/{harness_id}/credentials")
@@ -3743,7 +3730,7 @@ def group_assistant_live(group_id: str) -> dict[str, Any]:
 
 
 @read.get("/assistant/runs")
-def assistant_runs() -> dict[str, Any]:
+def assistant_runs(group_id: str | None = None) -> dict[str, Any]:
     """助手最近几轮做了什么（只读）。
 
     The engine writes every step to a local trace file; this face reads those
@@ -3751,10 +3738,13 @@ def assistant_runs() -> dict[str, Any]:
     which tool it called, what it saw.  The raw material (a 256KB forensics
     dump, say) stays on the server: the summary says how big it was and how it
     began, not the whole thing.
+
+    ``group_id`` 限定到本群：trace 文件都在同一目录下，不按群过滤时一个项目的
+    面板会显示别的项目最近一轮的助手过程。老 trace 没有群标记，按群查时跳过。
     """
     from app.assistant.runs import read_runs
 
-    return {"runs": read_runs(settings.data_dir)}
+    return {"runs": read_runs(settings.data_dir, group_id=group_id)}
 
 
 @read.get("/tasks/{task_id}/events")
@@ -3989,6 +3979,18 @@ def _ledger_identity(principal: Principal | None, requested: str | None) -> str:
     return harness_id
 
 
+def _require_ledger_group(database: Database, principal: Principal | None, group_id: str) -> None:
+    """窗口只能读写自己有足迹的群；human 令牌不受这条限（人在平台层面管全项目）。"""
+    if principal is None or principal.subject_type != "harness":
+        return
+    if not harness_in_group(database, group_id=group_id, harness_id=principal.subject_id):
+        raise ApiError(
+            "auth.permission_denied",
+            403,
+            "this window has no membership in that group",
+        )
+
+
 @ledger.get("")
 def read_ledger(
     group_id: str,
@@ -4002,12 +4004,13 @@ def read_ledger(
     条目默认是**有界**的（未收尾全部 + 最近 ``CLOSED_TAIL`` 条已收尾）；``?full=1``
     才回整本 —— 一本用了很久的账，全量 JSON 能到 MB 级（2026-11-30 实测 5000 条
     ≈1.2MB），而调用方几乎总是只缺最近几条。计数字段始终是全量的。
+
+    计数与条目走**同一份只读快照**：分两次查询时，并发的 ``ledger_set`` 会让这次
+    响应里的计数与条目互相矛盾。
     """
     who = _ledger_identity(principal, harness_id)
-    service = MemoryBookService(database)
-    payload = service.summary(group_id=group_id, harness_id=who)
-    payload["items"] = service.items(group_id=group_id, harness_id=who, full=full)
-    return payload
+    _require_ledger_group(database, principal, group_id)
+    return MemoryBookService(database).read_book(group_id=group_id, harness_id=who, full=full)
 
 
 @ledger.get("/books")
@@ -4045,7 +4048,20 @@ def add_ledger_item(
     principal: _guard("ledger:write"),
 ) -> dict[str, Any]:
     who = _ledger_identity(principal, body.harness_id)
+    _require_ledger_group(database, principal, body.group_id)
     actor = f"{principal.subject_type}:{principal.subject_id}" if principal else "unknown"
+    # 来源由令牌身份决定，不由请求体自报：窗口只能记 harness 自己的细步骤，
+    # 人只能记 human 事实；"平台"那档只属于平台自己的自动记账。
+    if principal is not None and principal.subject_type == "harness":
+        source = "harness"
+    else:
+        if body.source not in ("harness", "human"):
+            raise ApiError(
+                "ledger.rejected",
+                400,
+                "human tokens may only write source='human'",
+            )
+        source = "human"
     try:
         return MemoryBookService(database).add(
             group_id=body.group_id,
@@ -4054,7 +4070,7 @@ def add_ledger_item(
             status=body.status,
             reason=body.reason,
             task_id=body.task_id,
-            source=body.source,
+            source=source,
             actor=actor,
         )
     except LedgerError as exc:
@@ -4069,7 +4085,13 @@ def update_ledger_item(
     principal: _guard("ledger:write"),
 ) -> dict[str, Any]:
     who = _ledger_identity(principal, body.harness_id)
+    _require_ledger_group(database, principal, body.group_id)
     actor = f"{principal.subject_type}:{principal.subject_id}" if principal else "unknown"
+    # 与 MCP 工具同一条闸：窗口只能改自己记的（source=harness）条目，平台粗账
+    # 与人手写的事实不归它改；human 令牌可以整理整本账。
+    sources = (
+        ("harness",) if principal is not None and principal.subject_type == "harness" else None
+    )
     try:
         return MemoryBookService(database).update(
             group_id=body.group_id,
@@ -4078,6 +4100,7 @@ def update_ledger_item(
             status=body.status,
             reason=body.reason,
             actor=actor,
+            sources=sources,
         )
     except LedgerError as exc:
         # 越权与不存在同码：不让调用方借错误信息探别人的账。

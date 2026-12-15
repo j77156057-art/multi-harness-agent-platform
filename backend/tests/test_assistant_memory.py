@@ -216,3 +216,47 @@ def test_the_trace_summary_cuts_a_huge_observation_down(tmp_path):
 
 def test_no_trace_directory_is_not_an_error(tmp_path):
     assert read_runs(tmp_path) == []
+
+
+def test_read_runs_can_be_scoped_to_one_group(tmp_path):
+    """trace 目录不按群分文件夹：按群读时不能把别的项目的助手过程摆过来。"""
+    trace = tmp_path / "assistant" / "trace"
+    trace.mkdir(parents=True)
+    _write_trace(
+        trace,
+        "run-g1",
+        [
+            {"no": 1, "kind": "act", "tool": "group.tasks", "group_id": "G-1"},
+            {"run_id": "run-g1", "status": "done", "group_id": "G-1"},
+        ],
+    )
+    _write_trace(
+        trace,
+        "run-g2",
+        [
+            {"no": 1, "kind": "act", "tool": "group.tasks", "group_id": "G-2"},
+            {"run_id": "run-g2", "status": "done", "group_id": "G-2"},
+        ],
+    )
+    # 升级前的老 trace：没有 group_id 字段
+    _write_trace(
+        trace,
+        "run-legacy",
+        [
+            {"no": 1, "kind": "act", "tool": "group.tasks"},
+            {"run_id": "run-legacy", "status": "done"},
+        ],
+    )
+
+    only_g1 = read_runs(tmp_path, group_id="G-1")
+    assert [run["run_id"] for run in only_g1] == ["run-g1"]
+    assert only_g1[0]["group_id"] == "G-1"
+
+    assert [run["run_id"] for run in read_runs(tmp_path, group_id="G-2")] == ["run-g2"]
+    assert read_runs(tmp_path, group_id="G-missing") == []
+    # 不传 group_id（测试/独立工具）保持旧行为：全部都能读
+    assert {run["run_id"] for run in read_runs(tmp_path)} == {
+        "run-g1",
+        "run-g2",
+        "run-legacy",
+    }

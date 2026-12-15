@@ -16,12 +16,18 @@ import re
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
 from app.adapter.registry import HarnessRegistry
 from app.db.connection import Database
 
 #: Wire prefix so a scanned token is recognisable in logs/reports.
 TOKEN_PREFIX = "apt_"
+
+#: 本机凭据文件的形状：`apt_` + 64 位十六进制。文件名不参与判断 ——
+#: `start-formal.ps1` 里 pi 这个窗口用的是 `data/game-pi.key`，名字与 id 不同。
+_KEY_FILE_BYTES = 200
+_KEY_TOKEN_PATTERN = re.compile(r"apt_[a-f0-9]{64}")
 
 SUBJECT_TYPES = ("harness", "human")
 
@@ -61,6 +67,31 @@ class Principal:
 
 def hash_token(raw: str) -> str:
     return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def read_credential_files(directory: Path) -> dict[str, tuple[Path, str]]:
+    """本机每个 ``.key`` 文件里的凭据指纹 -> (文件路径, 明文)。
+
+    文件名是前人留下的约定，不是事实：``data/game-pi.key`` 属于窗口 ``pi``，
+    账本历史里还有 ``data/ledger-*.key`` 这类名字。谁是凭据的主人只由
+    ``auth_tokens`` 里的哈希决定，这里只负责回答"这台机器上现在有哪些凭据"。
+    不唯一、超长、不符合 ``apt_<64hex>`` 形状的文件一律忽略。
+    """
+    found: dict[str, tuple[Path, str]] = {}
+    try:
+        candidates = sorted(Path(directory).glob("*.key"))
+    except OSError:
+        return found
+    for path in candidates:
+        try:
+            if path.stat().st_size > _KEY_FILE_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if _KEY_TOKEN_PATTERN.fullmatch(text):
+            found[hash_token(text)[:19]] = (path, text)
+    return found
 
 
 def _now() -> str:

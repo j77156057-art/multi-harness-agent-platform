@@ -151,6 +151,7 @@ class AssistantLoop:
         system_prompt: str | None = None,
         run_id: str | None = None,
         trace_dir: Path | None = None,
+        group_id: str | None = None,
         self_check: bool = True,
     ) -> None:
         self.model = model
@@ -161,6 +162,8 @@ class AssistantLoop:
         self.trace_dir = (
             Path(trace_dir) if trace_dir else Path(settings.data_dir) / "assistant" / "trace"
         )
+        #: trace 属于哪个群：读面按群过滤，否则一个项目能看到别的项目的助手过程。
+        self.group_id = group_id
         self.self_check = self_check
 
     # ---------------------------------------------------------------- run
@@ -388,25 +391,26 @@ class AssistantLoop:
         return self.trace_dir / f"{self.run_id}.jsonl"
 
     def _trace_step(self, step: Step) -> None:
-        self._trace_write(json.dumps(step.as_json(), ensure_ascii=False))
+        record = step.as_json()
+        if self.group_id:
+            record["group_id"] = self.group_id
+        self._trace_write(json.dumps(record, ensure_ascii=False))
 
     def _write_final(self, result: dict[str, Any], state: _Run) -> str:
-        self._trace_write(
-            json.dumps(
-                {
-                    "run_id": self.run_id,
-                    "finished_at": time.time(),
-                    "status": result.get("status"),
-                    "reason": result.get("reason"),
-                    "self_check": result.get("self_check"),
-                    "calls_used": result.get("calls_used"),
-                    "steps": result.get("steps"),
-                    "token_accounting": self._usage_receipt(state),
-                    "model": getattr(self.model, "last_model", None),
-                },
-                ensure_ascii=False,
-            )
-        )
+        record = {
+            "run_id": self.run_id,
+            "finished_at": time.time(),
+            "status": result.get("status"),
+            "reason": result.get("reason"),
+            "self_check": result.get("self_check"),
+            "calls_used": result.get("calls_used"),
+            "steps": result.get("steps"),
+            "token_accounting": self._usage_receipt(state),
+            "model": getattr(self.model, "last_model", None),
+        }
+        if self.group_id:
+            record["group_id"] = self.group_id
+        self._trace_write(json.dumps(record, ensure_ascii=False))
         return str(self._trace_path()) if self._trace_path().exists() else "unavailable"
 
     @staticmethod

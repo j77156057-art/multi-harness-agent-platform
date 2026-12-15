@@ -527,6 +527,31 @@ export function mountFlatOffice({ root, project: projectOf, onStart, onStatus, o
     }
   }
 
+  function currentViewState() {
+    return {
+      filter: state.filter,
+      sort: state.sort,
+      groupBy: state.groupBy,
+      pageSize: Number(state.pageSize) || 20,
+      page: Number(state.page) || 1,
+      view: state.view,
+      openFolds: [...state.openFolds],
+      closedFolds: [...state.closedFolds],
+    };
+  }
+
+  /** 把某个项目存下来的视图装回 state（切项目时与首次挂载共用同一口径）。 */
+  function applyViewState(restored) {
+    state.view = restored.view || { kind: 'tasks', id: null };
+    state.filter = restored.filter || 'all';
+    state.sort = restored.sort || 'updated';
+    state.groupBy = restored.groupBy || 'person';
+    state.page = restored.page || 1;
+    state.pageSize = restored.pageSize || 20;
+    state.openFolds = new Set(restored.openFolds || []);
+    state.closedFolds = new Set(restored.closedFolds || []);
+  }
+
   /**
    * 把「刚才看到哪一页」落进 sessionStorage。
    *
@@ -536,16 +561,7 @@ export function mountFlatOffice({ root, project: projectOf, onStart, onStatus, o
    * `JSON.stringify`（对象只有十来个短字段），可以忽略。
    */
   function persistViewState() {
-    writeViewState({
-      filter: state.filter,
-      sort: state.sort,
-      groupBy: state.groupBy,
-      pageSize: Number(state.pageSize) || 20,
-      page: Number(state.page) || 1,
-      view: state.view,
-      openFolds: [...state.openFolds],
-      closedFolds: [...state.closedFolds],
-    }, scopeKey());
+    writeViewState(currentViewState(), scopeKey());
   }
 
   /**
@@ -4737,11 +4753,13 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
   const AGENT_APPLICATION_FIELDS = ['project_id', 'project_name', 'group_id', 'group_name', 'purpose', 'scope', 'expected_output'];
 
   async function loadAgentApplications() {
+    const scope = scopeKey();
     const requests = state.agentApplications;
     if (requests.loading) return false;
     requests.loading = true;
     try {
       const data = await api('/agent/project-creation-requests');
+      if (scope !== scopeKey()) return false;
       if (!Array.isArray(data.requests)) throw new Error('平台回包缺少 requests');
       requests.rows = data.requests;
       requests.loaded = true;
@@ -4749,10 +4767,10 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       requests.actionError = '';
       return true;
     } catch (error) {
-      requests.error = String(error.message || error);
+      if (scope === scopeKey()) requests.error = String(error.message || error);
       return false;
     } finally {
-      requests.loading = false;
+      if (scope === scopeKey()) requests.loading = false;
     }
   }
 
@@ -4790,7 +4808,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       </form>
       <div data-agent-application-error>
         ${requests.actionError ? `<p class="flat-project-request-error" role="alert">${escape(requests.actionError)}</p>` : ''}
-        ${requests.error ? `<div class="flat-project-request-error" role="alert"><span>读取失败：${escape(requests.error)}。已保留旧数据与当前输入。</span><button type="button" data-act="retry-agent-applications" ${requests.loading ? 'disabled' : ''}>重试</button></div>` : ''}
+        ${requests.error ? `<div class="flat-project-request-error" role="alert"><span>读取失败：${escape(requests.error)}。${requests.rows.length ? '已保留旧数据与当前输入。' : '当前输入仍保留。'}</span><button type="button" data-act="retry-agent-applications" ${requests.loading ? 'disabled' : ''}>重试</button></div>` : ''}
       </div>
       <section class="flat-agent-application-history" aria-label="我的申请状态">
         <h3>我的申请状态</h3>
@@ -7434,7 +7452,9 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       if (Object.hasOwn(requestCounts, String(row.status || ''))) requestCounts[String(row.status)] += 1;
     }
     const requestSummary = state.projectRequests.error
-      ? `读取失败 · 保留 ${state.projectRequests.rows.length} 条旧数据`
+      ? state.projectRequests.rows.length
+        ? `读取失败 · 保留 ${state.projectRequests.rows.length} 条旧数据`
+        : '读取失败'
       : !state.projectRequests.loaded
         ? '正在读取…'
         : state.projectRequests.rows.length
@@ -8046,12 +8066,14 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
    * 才会覆盖（读失败走 catch，碰不到 `state.ledgerBooks`）。
    */
   async function loadLedgerBooks() {
+    const scope = scopeKey();
     try {
       const result = await api('/ledger/books');
+      if (scope !== scopeKey()) return;
       state.ledgerBooks = Array.isArray(result.books) ? result.books : [];
       state.errors.ledger = '';
     } catch (error) {
-      state.errors.ledger = String((error && error.message) || error);
+      if (scope === scopeKey()) state.errors.ledger = String((error && error.message) || error);
     }
   }
 
@@ -8869,11 +8891,13 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
   }
 
   async function loadProjectCreationRequests() {
+    const scope = scopeKey();
     const requests = state.projectRequests;
     if (requests.loading) return false;
     requests.loading = true;
     try {
       const data = await api('/project-creation-requests');
+      if (scope !== scopeKey()) return false;
       if (!Array.isArray(data.requests)) throw new Error('平台回包缺少 requests');
       requests.rows = data.requests;
       requests.loaded = true;
@@ -8881,10 +8905,10 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       return true;
     } catch (error) {
       // 只记错误，绝不用空数组覆盖旧数据；首次失败时 loaded 仍保持 false。
-      requests.error = String(error.message || error);
+      if (scope === scopeKey()) requests.error = String(error.message || error);
       return false;
     } finally {
-      requests.loading = false;
+      if (scope === scopeKey()) requests.loading = false;
     }
   }
 
@@ -8900,38 +8924,108 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
     // 任务详情上 —— 等于把 A 区的东西摆进 B 区。读接口那边每个查询都带 group_id，
     // 数据没有串；串的是**界面自己的记忆**。
     const scopeId = String(((projectOf && projectOf()) || {}).id || '');
+    // 旧项目的请求可能在新项目刷新之后才落地：落地时若已经换了项目，整轮丢弃，
+    // 否则 A 项目的 `/tasks`、`/messages` 会覆盖 B 项目的 state（写入的是旧数据）。
+    const refreshScopeId = scopeId;
+    const isStale = () =>
+      String(((projectOf && projectOf()) || {}).id || '') !== refreshScopeId;
     if (state.projectId && scopeId && state.projectId !== scopeId) {
+      // 旧项目最后的状态先落回它自己的桶；再把新项目存过的视图装回 state。
+      // 不这样做的话，B 会继承 A 的筛选/页码，下一次 render() 的
+      // `persistViewState()` 又会把 A 的视图写进 B 的桶，覆盖 B 原来那份。
+      writeViewState(currentViewState(), state.projectId);
+      applyViewState(readViewState(scopeId));
+      // 下面这些都属于上一个项目：不清就会在新项目标题下显示旧数据（读失败时
+      // 保留旧值的策略只在同一项目内成立），或让两个项目的读数混在一张表里。
       state.selected = null;
-      state.view = { kind: 'tasks', id: null };
+      state.detail = null;
+      state.output = null;
+      state.failureOutput = null;
+      state.experiences = {
+        taskId: '',
+        loaded: false,
+        loading: false,
+        data: null,
+        injection: null,
+        error: '',
+        actionError: '',
+        busy: '',
+      };
+      state.assignment = null;
+      state.tasks = [];
       state.events = [];
       state.allEvents = false;
       state.chatOpen = new Set();
-      // 按窗口缓存的任务书属于上一个项目，留着会在新项目里被误命中。
-      state.windowSpecs = {};
+      state.messages = [];
+      state.messagesLoaded = false;
+      state.availability = [];
+      state.loaded = false;
+      state.roster = null;
+      state.rosterProbe = null;
+      state.status = null;
+      state.scope = null;
+      state.allocation = { rounds: [], loaded: false };
       state.plan = null;
       state.briefSummary = '';
       state.briefSummaryFor = '';
+      // 按窗口缓存的任务书属于上一个项目，留着会在新项目里被误命中。
+      state.windowSpecs = {};
       // 账本属于上一个项目：不清就会把 A 区窗口的清单摆进 B 区（这正是
       // 「不同区域的历史混进来」那一类问题）。
       state.ledgerBooks = [];
-      state.error = null;
+      state.assistantLive = null;
+      state.assistantRuns = [];
+      state.assistantError = '';
+      state.modelPicks = {};
+      state.modelTestPick = {};
+      state.modelTestResults = {};
+      state.modelTesting = {};
+      state.modelTestGroup = '';
+      state.tierEdit = null;
+      state.modelNote = '';
       state.memberNote = '';
+      // 项目创建申请/Agent 申请是按项目会话读的：旧 rows 不能挂在 B 的待批栏下。
+      Object.assign(state.projectRequests, {
+        rows: [],
+        loaded: false,
+        loading: false,
+        error: '',
+        actionError: '',
+        busy: '',
+      });
+      Object.assign(state.agentApplications, {
+        rows: [],
+        loaded: false,
+        loading: false,
+        for: '',
+        error: '',
+        actionError: '',
+        busy: false,
+      });
+      state.errors = { events: '', availability: '', messages: '', pool: '', plan: '', ledger: '' };
+      state.error = null;
+      // 指纹也必须清：否则「新项目恰好也是空任务表」会被判成数据没变，整屏跳过
+      // 重画，标题与表格还停在上一个项目的画面上。
+      state.quickSignature = '';
+      state.viewSignature = '';
       // 输入框里的半句话也属于上一个项目：换成这个项目自己的（多半是空的）。
-      // 实测（2026-11-26）：不换的话，A 项目群聊里打的字会原样出现在 B 项目的
-      // 输入框里 —— 存储已经按项目分好了，但这份内存副本是挂载时读的一次。
+      // 先把这个项目可能还在 250ms 防抖里没落盘的字写回它自己的桶，再换新项目的
+      // 桶；然后把 DOM 输入框改成新项目的值 —— 不能只是清空，否则紧接着的
+      // `captureDrafts()` 会把 DOM 里的空串当成新项目的草稿，把新项目自己存的
+      // 那份也覆盖掉。
+      writeDrafts(drafts.fields, state.projectId);
       drafts.fields = readDrafts(scopeId);
       drafts.focus = '';
-      // 还得多一步：DOM 里那几个输入框仍留着上一个项目的字，而每次重画前的
-      // `captureDrafts()` 会把它们**原样写回** drafts.fields —— 上面这行等于白做。
-      // 先把 DOM 清空，captureDrafts 再跑就是写空值。
       root.querySelectorAll('[data-draft]').forEach((field) => {
-        field.value = '';
+        const saved = drafts.fields[field.dataset.draft];
+        field.value = saved === undefined ? '' : saved;
       });
     }
     if (scopeId) state.projectId = scopeId;
     let probed = null;
     if (wantProbe) {
       probed = await api('/pool/probe', {}).catch(() => null);
+      if (isStale()) return;
     }
     try {
       const scope = projectScope() || (projectOf && projectOf());
@@ -8963,6 +9057,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
         api('/tasks'),
         api('/events?limit=400'),
       ]);
+      if (isStale()) return;
       // 任务请求失败不能伪装成「暂无任务」：保留可读错误与重试入口。
       if (tasksResult.status === 'rejected') {
         throw new Error(`任务读取失败：${tasksResult.reason?.message || tasksResult.reason || '网络不可用'}`);
@@ -9006,6 +9101,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       const availability = await api('/availability')
         .then((value) => ({ value }))
         .catch((error) => ({ error }));
+      if (isStale()) return;
       if (availability.error) {
         state.errors.availability = String(availability.error.message || availability.error);
       } else {
@@ -9054,13 +9150,14 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
         // 分配轮：有没有一轮开着、哪条活还没定人。读不到就当没有，不编。
         api('/allocation/rounds?state=open')
           .then((data) => {
-            state.allocation = { rounds: data.rounds || [], loaded: true };
+            if (!isStale()) state.allocation = { rounds: data.rounds || [], loaded: true };
           })
           .catch(() => {
-            state.allocation = { rounds: [], loaded: false };
+            if (!isStale()) state.allocation = { rounds: [], loaded: false };
           }),
         projectRequestsRead,
       ]);
+      if (isStale()) return;
       // 这一轮读到的池子是**发起时**的状态：要是这期间有人定过档（探针/定档
       // 写进去的更新鲜），就别用这份旧的盖上去。
       if (pool.__error) {
@@ -9100,8 +9197,9 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       state.events = events.events || [];
       // 人话从平台来（问过的会缓存，不会每 15 秒问一次）。
       await loadWording();
+      if (isStale()) return;
     } catch (error) {
-      state.error = String(error.message || error);
+      if (!isStale()) state.error = String(error.message || error);
     }
     // **数据没变就别重画。**
     //

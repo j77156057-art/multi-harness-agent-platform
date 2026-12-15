@@ -32,13 +32,86 @@
 const DRAFT_KEY = 'agent-office.drafts.v1';
 const VIEW_KEY = 'agent-office.view.v1';
 
-//: 这份记忆属于哪个项目。
+//: 这两份记忆按项目分桶存：`{"__scopes": {"<scope>": {...}, ...}}`。
 //:
-//: 办公室实例只挂载一次（main.js：`if (!office && !officePending)`），切项目不
-//: 重载页面，sessionStorage 还是同一份。没有这个字段时，A 项目里打开的任务详情、
-//: 筛选、写到一半的草稿，会在 B 项目里原地复活 —— 数据接口每个查询都带 group_id，
-//: 串的不是数据，是界面的记忆。
+//: 以前每个 key 只存一个项目（带 `__scope` 字段的单份对象）：切到空项目 B 时
+//: 写 B 的空草稿/默认视图会把 key 整个删掉/覆盖，切回 A 就没了。分桶后只动
+//: 当前项目的桶，别的项目原样保留。
+//:
+//: 老格式仍然可读：带 `__scope` 的对象归那个项目，不带 `__scope` 的平铺对象
+//: 按"未分项目"读（升级前留下的数据不丢）；下一次写入时搬到新桶里。
 const SCOPE_FIELD = '__scope';
+const SCOPES_FIELD = '__scopes';
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** 读一个 key：`{buckets: Map<scope, 原始对象>, legacy: {scope, fields} | null}`。 */
+function parseStored(store, key) {
+  let parsed;
+  try {
+    const raw = store.getItem(key);
+    if (!raw) return { buckets: new Map(), legacy: null };
+    parsed = JSON.parse(raw);
+  } catch {
+    return { buckets: new Map(), legacy: null };
+  }
+  if (!isPlainObject(parsed)) return { buckets: new Map(), legacy: null };
+  if (isPlainObject(parsed[SCOPES_FIELD])) {
+    const buckets = new Map();
+    for (const [scope, fields] of Object.entries(parsed[SCOPES_FIELD])) {
+      if (isPlainObject(fields)) buckets.set(scope, fields);
+    }
+    return { buckets, legacy: null };
+  }
+  // 老单份格式：有 `__scope` 就是那个项目的，没有就是升级前的项目无关数据。
+  const scope = typeof parsed[SCOPE_FIELD] === 'string' ? parsed[SCOPE_FIELD] : '';
+  return { buckets: new Map(), legacy: { scope, fields: parsed } };
+}
+
+function serializeBuckets(store, key, buckets) {
+  if (!buckets.size) {
+    store.removeItem(key);
+    return true;
+  }
+  store.setItem(key, JSON.stringify({ [SCOPES_FIELD]: Object.fromEntries(buckets) }));
+  return true;
+}
+
+/** 只留能落盘的草稿字段（名字/内容双档过滤，内部字段剔除）。 */
+function draftFields(source) {
+  const kept = {};
+  if (!isPlainObject(source)) return kept;
+  for (const [name, value] of Object.entries(source)) {
+    if (name === SCOPE_FIELD || name === SCOPES_FIELD) continue;
+    if (isPersistableDraft(name, value)) kept[name] = value;
+  }
+  return kept;
+}
+
+/** 只留认得的视图字段（读与写共用一份白名单校验）。 */
+function viewFields(source) {
+  const kept = {};
+  if (!isPlainObject(source)) return kept;
+  if (VIEW_FILTERS.has(source.filter)) kept.filter = source.filter;
+  if (VIEW_SORTS.has(source.sort)) kept.sort = source.sort;
+  if (VIEW_GROUPS.has(source.groupBy)) kept.groupBy = source.groupBy;
+  const size = positiveInt(source.pageSize, VIEW_PAGE_SIZES);
+  if (size) kept.pageSize = size;
+  const page = positiveInt(source.page);
+  if (page && page <= 10000) kept.page = page;
+  if (source.view && typeof source.view === 'object' && VIEW_KINDS.has(source.view.kind)) {
+    const id = typeof source.view.id === 'string' && source.view.id ? source.view.id : null;
+    // `window` 必须带 id：没有 id 的窗口页画不出来。
+    if (source.view.kind !== 'window' || id) kept.view = { kind: source.view.kind, id };
+  }
+  const open = foldList(source.openFolds);
+  const closed = foldList(source.closedFolds);
+  if (open.length) kept.openFolds = open;
+  if (closed.length) kept.closedFolds = closed;
+  return kept;
+}
 
 // 字段名里出现这些**词**（按 - 和 _ 拆开算）就当凭据。
 const SECRET_WORDS = new Set([
@@ -129,47 +202,45 @@ export function isPersistableDraft(name, value) {
 
 /** 读草稿：`{[名字]: 值}`，坏的/凭据的一律丢掉。
  *
- * `scope` 是这份草稿属于哪个项目。传了就只读同项目的 —— 否则 A 项目群聊里
+ * `scope` 是这份草稿属于哪个项目。传了就只读同项目的桶 —— 否则 A 项目群聊里
  * 写到一半的那句话，会在 B 项目的输入框里原地复活（办公室实例只挂载一次，
- * 切项目不重载页面，sessionStorage 也是同一个）。不传（测试用）不校验。 */
+ * 切项目不重载页面，sessionStorage 也是同一个）。不传（测试用）读 '未分项目' 桶。 */
 export function readDrafts(scope = '') {
   const store = storage();
   if (!store) return {};
   try {
-    const raw = store.getItem(DRAFT_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const storedScope = typeof parsed[SCOPE_FIELD] === 'string' ? parsed[SCOPE_FIELD] : '';
-    if (scope && storedScope && storedScope !== scope) return {};
-    const kept = {};
-    for (const [name, value] of Object.entries(parsed)) {
-      if (name === SCOPE_FIELD) continue;
-      if (isPersistableDraft(name, value)) kept[name] = value;
+    const parsed = parseStored(store, DRAFT_KEY);
+    if (parsed.legacy) {
+      if (scope && parsed.legacy.scope && parsed.legacy.scope !== String(scope)) return {};
+      return draftFields(parsed.legacy.fields);
     }
-    return kept;
+    return draftFields(parsed.buckets.get(String(scope)));
   } catch {
     return {};
   }
 }
 
-/** 写草稿：只写能落盘的那几格；一格都不剩就把键删掉（别留个空壳）。 */
+/** 写草稿：只写能落盘的那几格；当前项目的桶空了只删这一桶，别的项目保留。
+ *  所有项目都空了才把 key 删掉（别留个空壳）。 */
 export function writeDrafts(fields, scope = '') {
   const store = storage();
   if (!store) return false;
   try {
-    const kept = {};
-    for (const [name, value] of Object.entries(fields || {})) {
-      if (name === SCOPE_FIELD) continue;
-      if (isPersistableDraft(name, value)) kept[name] = value;
+    const parsed = parseStored(store, DRAFT_KEY);
+    const buckets = new Map();
+    for (const [name, value] of parsed.buckets) buckets.set(name, draftFields(value));
+    if (parsed.legacy && parsed.legacy.scope) {
+      // 老单份记录属于一个具体项目：先搬进它自己的桶，别在写另一个项目时丢掉。
+      const old = draftFields(parsed.legacy.fields);
+      if (Object.keys(old).length && !buckets.has(parsed.legacy.scope)) {
+        buckets.set(parsed.legacy.scope, old);
+      }
     }
-    if (!Object.keys(kept).length) {
-      store.removeItem(DRAFT_KEY);
-      return true;
-    }
-    if (scope) kept[SCOPE_FIELD] = String(scope);
-    store.setItem(DRAFT_KEY, JSON.stringify(kept));
-    return true;
+    const key = String(scope);
+    const kept = draftFields(fields);
+    if (Object.keys(kept).length) buckets.set(key, kept);
+    else buckets.delete(key);
+    return serializeBuckets(store, DRAFT_KEY, buckets);
   } catch {
     // 存不下（隐私模式、配额）只意味着这一格不跨刷新，不影响正事。
     return false;
@@ -222,51 +293,43 @@ function foldList(raw) {
 
 /**
  * 读视图状态：只返回**认得出来**的字段，认不出的直接不带 —— 调用方保留自己的默认值。
- * 没存过就返回 `{}`（等价于"按默认摆"）。
+ * 没存过就返回 `{}`（等价于"按默认摆"）。按项目分桶，只读当前项目的；老单份
+ * 格式（带/不带 `__scope`）仍可读，写入时迁到新桶。
  */
 export function readViewState(scope = '') {
   const store = storage();
   if (!store) return {};
   try {
-    const raw = store.getItem(VIEW_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    // 项目对不上就当没存：宁可回到默认视图，也不要把上一个项目的位置带过来。
-    const storedScope = typeof parsed[SCOPE_FIELD] === 'string' ? parsed[SCOPE_FIELD] : '';
-    if (scope && storedScope && storedScope !== scope) return {};
-    const kept = {};
-    if (VIEW_FILTERS.has(parsed.filter)) kept.filter = parsed.filter;
-    if (VIEW_SORTS.has(parsed.sort)) kept.sort = parsed.sort;
-    if (VIEW_GROUPS.has(parsed.groupBy)) kept.groupBy = parsed.groupBy;
-    const size = positiveInt(parsed.pageSize, VIEW_PAGE_SIZES);
-    if (size) kept.pageSize = size;
-    const page = positiveInt(parsed.page);
-    if (page && page <= 10000) kept.page = page;
-    if (parsed.view && typeof parsed.view === 'object' && VIEW_KINDS.has(parsed.view.kind)) {
-      const id = typeof parsed.view.id === 'string' && parsed.view.id ? parsed.view.id : null;
-      // `window` 必须带 id：没有 id 的窗口页画不出来。
-      if (parsed.view.kind !== 'window' || id) kept.view = { kind: parsed.view.kind, id };
+    const parsed = parseStored(store, VIEW_KEY);
+    if (parsed.legacy) {
+      if (scope && parsed.legacy.scope && parsed.legacy.scope !== String(scope)) return {};
+      return viewFields(parsed.legacy.fields);
     }
-    const open = foldList(parsed.openFolds);
-    const closed = foldList(parsed.closedFolds);
-    if (open.length) kept.openFolds = open;
-    if (closed.length) kept.closedFolds = closed;
-    return kept;
+    return viewFields(parsed.buckets.get(String(scope)));
   } catch {
     return {};
   }
 }
 
-/** 写视图状态；写失败不影响界面。 */
+/** 写视图状态；写失败不影响界面。只动当前项目的桶，空桶删掉，全空才删 key。 */
 export function writeViewState(viewState, scope = '') {
   const store = storage();
   if (!store) return false;
   try {
-    const payload = { ...(viewState || {}) };
-    if (scope) payload[SCOPE_FIELD] = String(scope);
-    store.setItem(VIEW_KEY, JSON.stringify(payload));
-    return true;
+    const parsed = parseStored(store, VIEW_KEY);
+    const buckets = new Map();
+    for (const [name, value] of parsed.buckets) buckets.set(name, viewFields(value));
+    if (parsed.legacy && parsed.legacy.scope) {
+      const old = viewFields(parsed.legacy.fields);
+      if (Object.keys(old).length && !buckets.has(parsed.legacy.scope)) {
+        buckets.set(parsed.legacy.scope, old);
+      }
+    }
+    const key = String(scope);
+    const kept = viewFields(viewState);
+    if (Object.keys(kept).length) buckets.set(key, kept);
+    else buckets.delete(key);
+    return serializeBuckets(store, VIEW_KEY, buckets);
   } catch {
     return false;
   }

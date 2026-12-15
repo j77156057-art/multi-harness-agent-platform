@@ -41,7 +41,8 @@ def main(argv: list[str] | None = None) -> int:
     if not report.get("reachable"):
         print("[probe] 后端不可达，本轮没有补发。", file=sys.stderr)
         return 1
-    if report["failed"] and not report["ok"]:
+    if not report.get("ok"):
+        print("[probe] 本轮没有任何窗口补成功（全部跳过或失败）。", file=sys.stderr)
         return 1
     return 0
 

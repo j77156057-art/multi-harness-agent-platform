@@ -25,6 +25,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from app.auth.tokens import read_credential_files
 from app.config import settings
 from app.db.connection import Database
 
@@ -36,11 +37,17 @@ DEFAULT_EVERY_SECONDS = 6 * 60 * 60
 def _probe(
     base_url: str, harness_id: str, token: str, row: dict[str, object]
 ) -> tuple[int, object]:
+    try:
+        capabilities = json.loads(str(row["caps"] or "[]"))
+    except ValueError:
+        return 0, "registration capabilities_json is not valid JSON"
+    if not isinstance(capabilities, list):
+        return 0, "registration capabilities_json is not a list"
     body = {
         "harness_id": harness_id,
         "adapter": str(row["adapter"] or "unknown"),
         "adapter_version": str(row["version"] or "1.0.0"),
-        "self_reported_capabilities": json.loads(str(row["caps"] or "[]")),
+        "self_reported_capabilities": capabilities,
     }
     request = urllib.request.Request(
         f"{base_url}/api/v1/adapter/probe",
@@ -52,9 +59,42 @@ def _probe(
         with urllib.request.urlopen(request, timeout=15) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode()[:200]
+        return exc.code, exc.read().decode(errors="replace")[:200]
     except OSError as exc:
-        return 0, str(exc)
+        return 0, str(exc)[:200]
+    except ValueError as exc:
+        # 200 但不是 JSON（代理页/误配的反向代理）：记成这一条失败，别把整轮任务打断。
+        return 0, f"response is not JSON: {exc}"
+
+
+def _key_for_harness(database: Database, key_dir: Path) -> dict[str, tuple[Path, str]]:
+    """harness_id -> (凭据文件, 明文)。只认该窗口**仍然有效**的那把凭据。
+
+    文件名不参与身份判断（历史遗留 `game-pi.key`、`ledger-*.key`）；按
+    ``auth_tokens`` 里的哈希把在线窗口与磁盘上的 ``*.key`` 对上。同一个窗口有
+    多把有效凭据时优先 ``<harness_id>.key``，其次按查询顺序取第一把。
+    """
+    files = read_credential_files(key_dir)
+    if not files:
+        return {}
+    rows = database.read(
+        "SELECT subject_id, token_hash FROM auth_tokens"
+        " WHERE subject_type = 'harness' AND revoked_at IS NULL"
+        " ORDER BY subject_id, created_at DESC, token_hash"
+    )
+    candidates: dict[str, list[tuple[Path, str]]] = {}
+    for row in rows:
+        hit = files.get(str(row["token_hash"])[:19])
+        if hit is not None:
+            candidates.setdefault(str(row["subject_id"]), []).append(hit)
+    chosen: dict[str, tuple[Path, str]] = {}
+    for harness_id, options in candidates.items():
+        exact = next(
+            (item for item in options if item[0].name == f"{harness_id}.key"),
+            None,
+        )
+        chosen[harness_id] = exact or options[0]
+    return chosen
 
 
 def probe_heartbeat(
@@ -69,7 +109,7 @@ def probe_heartbeat(
     ``dry_run`` 只列会发哪些，不发请求也不探后端存活 —— 给运维先看一眼用。
     """
     base = base_url or f"http://{settings.host}:{settings.port}"
-    keys = key_dir or settings.data_dir
+    keys = Path(key_dir) if key_dir is not None else settings.data_dir
 
     if not dry_run:
         try:
@@ -97,16 +137,17 @@ def probe_heartbeat(
     ok: list[str] = []
     skipped: list[str] = []
     failed: list[dict[str, object]] = []
+    tokens = _key_for_harness(database, keys)
     for row in rows:
         harness_id = str(row["harness_id"])
-        key_file = keys / f"{harness_id}.key"
-        if not key_file.exists():
+        chosen = tokens.get(harness_id)
+        if chosen is None:
             skipped.append(harness_id)
             continue
         if dry_run:
             ok.append(f"{harness_id}(dry-run)")
             continue
-        status, payload = _probe(base, harness_id, key_file.read_text().strip(), dict(row))
+        status, payload = _probe(base, harness_id, chosen[1], dict(row))
         if status == 200 and isinstance(payload, dict):
             ok.append(f"{harness_id}(degraded={payload.get('degraded')})")
         else:

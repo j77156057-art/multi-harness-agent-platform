@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import uuid
 from datetime import UTC, datetime
@@ -151,6 +152,40 @@ def ensure_book(conn: sqlite3.Connection, *, group_id: str, harness_id: str) -> 
     return book_id
 
 
+def harness_in_group(database: Database, *, group_id: str, harness_id: str) -> bool:
+    """这个窗口是否在这个群里留下过足迹（或已经有本群账本）。
+
+    账本按 (群, 窗口) 分本，但 HTTP 的 ``group_id`` 来自请求体/查询参数；不校验
+    归属的话，一个窗口令牌就能往别的项目的群里写账本、建新书。成员口径与
+    ``group_roster`` 一致：出现在本群任务（owner / 被指派 / 名字在 assigned 列表）
+    或本群历史 attempt（executor）里；已有本群账本自然也算。
+    """
+    existing = database.read(
+        "SELECT 1 FROM memory_books WHERE group_id = ? AND harness_id = ? LIMIT 1",
+        (group_id, harness_id),
+    )
+    if existing:
+        return True
+    for row in database.read(
+        "SELECT owner, assigned_to, assigned_harness_ids_json FROM tasks WHERE group_id = ?",
+        (group_id,),
+    ):
+        if str(row["owner"] or "") == harness_id or str(row["assigned_to"] or "") == harness_id:
+            return True
+        try:
+            assigned = json.loads(str(row["assigned_harness_ids_json"] or "[]"))
+        except ValueError:
+            assigned = []
+        if isinstance(assigned, list) and harness_id in [str(item) for item in assigned]:
+            return True
+    attempt = database.read(
+        "SELECT 1 FROM task_attempts a JOIN tasks t ON t.task_id = a.task_id"
+        " WHERE t.group_id = ? AND a.owner = ? LIMIT 1",
+        (group_id, harness_id),
+    )
+    return bool(attempt)
+
+
 def _set_item_status(
     conn: sqlite3.Connection,
     *,
@@ -190,8 +225,6 @@ def _snapshot_title(conn: sqlite3.Connection, *, task_id: str, snapshot_id: str 
     ).fetchone()
     if row is None:
         return ""
-    import json
-
     try:
         document = json.loads(str(row["content_json"]))
     except ValueError:
@@ -490,19 +523,21 @@ class MemoryBookService:
 
     # ------------------------------------------------------------- 读
 
-    def items(self, *, group_id: str, harness_id: str, full: bool = False) -> list[dict[str, Any]]:
-        """未完成**全部** + 最近 ``CLOSED_TAIL`` 条已收尾（按 seq 升序）。
-
-        ``full=True`` 才把整本账拉回来。默认有界不是"少给"：面板要看的未收尾
-        一条不少，已收尾的那一截本来就只用来回答"最后做完的几件是什么"。
-        """
-        rows = self.database.read(
+    def _items_on(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        group_id: str,
+        harness_id: str,
+        full: bool = False,
+    ) -> list[dict[str, Any]]:
+        rows = conn.execute(
             "SELECT i.* FROM memory_book_items i"
             " JOIN memory_books b ON b.book_id = i.book_id"
             " WHERE b.group_id = ? AND b.harness_id = ? AND i.status NOT IN (?, ?)"
             " ORDER BY i.seq",
             (group_id, harness_id, *CLOSED),
-        )
+        ).fetchall()
         closed_sql = (
             "SELECT i.* FROM memory_book_items i"
             " JOIN memory_books b ON b.book_id = i.book_id"
@@ -512,21 +547,18 @@ class MemoryBookService:
         closed_args: tuple[object, ...] = (group_id, harness_id, *CLOSED)
         if not full:
             closed_args += (CLOSED_TAIL,)
-        rows += self.database.read(closed_sql, closed_args)
+        rows += conn.execute(closed_sql, closed_args).fetchall()
         return sorted((dict(row) for row in rows), key=lambda item: int(item["seq"]))
 
-    def summary(self, *, group_id: str, harness_id: str) -> dict[str, Any]:
-        """计数走 SQL 聚合，不把行搬回来。
-
-        ``items()`` 有界之后更不能拿它数数：那会把已收尾的老记录算漏。以前这里
-        是 ``len(items())`` —— 一本 5000 条的账，为了五个数字搬 5000 行。
-        """
-        rows = self.database.read(
+    def _summary_on(
+        self, conn: sqlite3.Connection, *, group_id: str, harness_id: str
+    ) -> dict[str, Any]:
+        rows = conn.execute(
             "SELECT i.status AS status, COUNT(*) AS n FROM memory_book_items i"
             " JOIN memory_books b ON b.book_id = i.book_id"
             " WHERE b.group_id = ? AND b.harness_id = ? GROUP BY i.status",
             (group_id, harness_id),
-        )
+        ).fetchall()
         counts = {status: 0 for status in STATUSES}
         for row in rows:
             counts[str(row["status"])] = int(row["n"])
@@ -538,6 +570,41 @@ class MemoryBookService:
             "counts": counts,
             "open": total - counts[STATUS_DONE] - counts[STATUS_DROPPED],
         }
+
+    def items(self, *, group_id: str, harness_id: str, full: bool = False) -> list[dict[str, Any]]:
+        """未完成**全部** + 最近 ``CLOSED_TAIL`` 条已收尾（按 seq 升序）。
+
+        ``full=True`` 才把整本账拉回来。默认有界不是"少给"：面板要看的未收尾
+        一条不少，已收尾的那一截本来就只用来回答"最后做完的几件是什么"。
+
+        两条 SELECT 在**同一份快照**里：否则并发改状态时同一条会被"未收尾"
+        和"已收尾"各命中一次，一次读取里出现两条同 seq、状态互相矛盾的条目。
+        """
+        with self.database.read_snapshot() as conn:
+            return self._items_on(conn, group_id=group_id, harness_id=harness_id, full=full)
+
+    def summary(self, *, group_id: str, harness_id: str) -> dict[str, Any]:
+        """计数走 SQL 聚合，不把行搬回来。
+
+        ``items()`` 有界之后更不能拿它数数：那会把已收尾的老记录算漏。以前这里
+        是 ``len(items())`` —— 一本 5000 条的账，为了五个数字搬 5000 行。
+        """
+        with self.database.read_snapshot() as conn:
+            return self._summary_on(conn, group_id=group_id, harness_id=harness_id)
+
+    def read_book(self, *, group_id: str, harness_id: str, full: bool = False) -> dict[str, Any]:
+        """一本账的一次读面：摘要与条目取**同一份快照**。
+
+        HTTP 的 ``GET /ledger`` 以前先 ``summary()`` 再 ``items()``，各开一条
+        连接：并发的 ``ledger_set`` 落在两次查询之间时，计数说 1 条在做、明细
+        却是已完成。这里把两次查询放进同一条只读事务，响应内部自洽。
+        """
+        with self.database.read_snapshot() as conn:
+            payload = self._summary_on(conn, group_id=group_id, harness_id=harness_id)
+            payload["items"] = self._items_on(
+                conn, group_id=group_id, harness_id=harness_id, full=full
+            )
+        return payload
 
     def books(self, *, group_id: str, full: bool = False) -> list[dict[str, Any]]:
         """本群**所有**窗口的账本 —— 只给人看的那一面。
@@ -554,42 +621,45 @@ class MemoryBookService:
         「已完成 12」不能因为只回 20 条就变成「已完成 20」。``truncated`` 告诉
         调用方已收尾那一截是不是被截了。
         """
-        book_rows = self.database.read(
-            "SELECT book_id, harness_id, updated_at FROM memory_books"
-            " WHERE group_id = ? ORDER BY harness_id",
-            (group_id,),
-        )
-        if not book_rows:
-            return []
-        count_rows = self.database.read(
-            "SELECT b.book_id AS book_id, i.status AS status, COUNT(*) AS n"
-            " FROM memory_books b JOIN memory_book_items i ON i.book_id = b.book_id"
-            " WHERE b.group_id = ? GROUP BY b.book_id, i.status",
-            (group_id,),
-        )
-        open_rows = self.database.read(
-            "SELECT i.* FROM memory_book_items i"
-            " JOIN memory_books b ON b.book_id = i.book_id"
-            " WHERE b.group_id = ? AND i.status NOT IN (?, ?) ORDER BY i.seq",
-            (group_id, *CLOSED),
-        )
-        closed_source = (
-            "SELECT i.*"
-            + (
-                ""
-                if full
-                else ", ROW_NUMBER() OVER (PARTITION BY i.book_id ORDER BY i.seq DESC) AS rn"
+        with self.database.read_snapshot() as conn:
+            book_rows = conn.execute(
+                "SELECT book_id, harness_id, updated_at FROM memory_books"
+                " WHERE group_id = ? ORDER BY harness_id",
+                (group_id,),
+            ).fetchall()
+            if not book_rows:
+                return []
+            count_rows = conn.execute(
+                "SELECT b.book_id AS book_id, i.status AS status, COUNT(*) AS n"
+                " FROM memory_books b JOIN memory_book_items i ON i.book_id = b.book_id"
+                " WHERE b.group_id = ? GROUP BY b.book_id, i.status",
+                (group_id,),
+            ).fetchall()
+            open_rows = conn.execute(
+                "SELECT i.* FROM memory_book_items i"
+                " JOIN memory_books b ON b.book_id = i.book_id"
+                " WHERE b.group_id = ? AND i.status NOT IN (?, ?) ORDER BY i.seq",
+                (group_id, *CLOSED),
+            ).fetchall()
+            closed_source = (
+                "SELECT i.*"
+                + (
+                    ""
+                    if full
+                    else ", ROW_NUMBER() OVER (PARTITION BY i.book_id ORDER BY i.seq DESC) AS rn"
+                )
+                + " FROM memory_book_items i JOIN memory_books b ON b.book_id = i.book_id"
+                " WHERE b.group_id = ? AND i.status IN (?, ?)"
             )
-            + " FROM memory_book_items i JOIN memory_books b ON b.book_id = i.book_id"
-            " WHERE b.group_id = ? AND i.status IN (?, ?)"
-        )
-        if full:
-            closed_rows = self.database.read(closed_source + " ORDER BY i.seq", (group_id, *CLOSED))
-        else:
-            closed_rows = self.database.read(
-                f"SELECT * FROM ({closed_source}) WHERE rn <= ? ORDER BY seq",
-                (group_id, *CLOSED, CLOSED_TAIL),
-            )
+            if full:
+                closed_rows = conn.execute(
+                    closed_source + " ORDER BY i.seq", (group_id, *CLOSED)
+                ).fetchall()
+            else:
+                closed_rows = conn.execute(
+                    f"SELECT * FROM ({closed_source}) WHERE rn <= ? ORDER BY seq",
+                    (group_id, *CLOSED, CLOSED_TAIL),
+                ).fetchall()
 
         def item_of(row: Any) -> dict[str, Any]:
             return {
@@ -649,12 +719,15 @@ class MemoryBookService:
         """
         # 计数走 summary（SQL 聚合、全量口径）：items() 现在只回最近 CLOSED_TAIL
         # 条已收尾，拿它数「一共多少条」会少报。
-        summary = self.summary(group_id=group_id, harness_id=harness_id)
-        total = int(summary["total"])
-        if not total:
-            return ""
-        counts = summary["counts"]
-        items = self.items(group_id=group_id, harness_id=harness_id)
+        # 两次查询必须在同一份快照里：否则「共 N 条 / 未完成 M 条」与下面列出的
+        # 条目可能来自不同时刻，模型会照着自相矛盾的清单行动。
+        with self.database.read_snapshot() as conn:
+            summary = self._summary_on(conn, group_id=group_id, harness_id=harness_id)
+            total = int(summary["total"])
+            if not total:
+                return ""
+            counts = summary["counts"]
+            items = self._items_on(conn, group_id=group_id, harness_id=harness_id)
         open_items = [i for i in items if str(i["status"]) not in CLOSED]
         if not open_items:
             return (

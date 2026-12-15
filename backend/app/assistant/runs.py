@@ -24,9 +24,6 @@ MAX_RUNS = 5
 MAX_OBSERVATION_CHARS = 320
 MAX_THOUGHT_CHARS = 240
 
-#: 一次读多少个 trace 文件（按修改时间倒序取）。
-MAX_FILES = 20
-
 
 def trace_dir(data_dir: Path | str) -> Path:
     """助手 trace 的落点（与 assistant worker 写的是同一个约定）。"""
@@ -47,12 +44,18 @@ def _summarise_observation(observation: Any) -> str:
     return f"{len(text)} 字符 · {head}"
 
 
-def read_runs(data_dir: Path | str, *, limit: int = MAX_RUNS) -> list[dict[str, Any]]:
+def read_runs(
+    data_dir: Path | str, *, limit: int = MAX_RUNS, group_id: str | None = None
+) -> list[dict[str, Any]]:
     """最近几轮助手的步骤摘要（新的在前）。
 
     A run that never finished is still worth showing (its steps are the record
     of what it did before it stopped) -- but it says so: ``status`` is
     "未跑完" rather than an empty field.
+
+    ``group_id`` 给定时只回这个群的 trace（读面按群隔离）；没给时保持旧行为
+    （测试/独立工具读全部）。老 trace 里没有 ``group_id`` 字段的，按群查时跳过 ——
+    不知道属于哪个群的记录不能摆进某个项目的面板。
     """
     directory = trace_dir(data_dir)
     if not directory.is_dir():
@@ -61,13 +64,16 @@ def read_runs(data_dir: Path | str, *, limit: int = MAX_RUNS) -> list[dict[str, 
         (path for path in directory.glob("run-*.jsonl")),
         key=lambda path: path.stat().st_mtime,
         reverse=True,
-    )[:MAX_FILES]
+    )
 
     runs: list[dict[str, Any]] = []
     for path in files:
         summary = _read_one(path)
-        if summary is not None:
-            runs.append(summary)
+        if summary is None:
+            continue
+        if group_id is not None and str(summary.get("group_id") or "") != str(group_id):
+            continue
+        runs.append(summary)
         if len(runs) >= limit:
             break
     return runs
@@ -77,6 +83,7 @@ def _read_one(path: Path) -> dict[str, Any] | None:
     """读一个 trace 文件：步骤 + 收尾那一行。"""
     steps: list[dict[str, Any]] = []
     tail: dict[str, Any] = {}
+    group_id = ""
     try:
         with path.open("r", encoding="utf-8") as handle:
             for raw in handle:
@@ -89,6 +96,8 @@ def _read_one(path: Path) -> dict[str, Any] | None:
                     continue
                 if not isinstance(row, dict):
                     continue
+                if isinstance(row.get("group_id"), str) and row["group_id"]:
+                    group_id = row["group_id"]
                 if "run_id" in row:
                     tail = row
                     continue
@@ -119,5 +128,6 @@ def _read_one(path: Path) -> dict[str, Any] | None:
         "model": tail.get("model"),
         "self_check": tail.get("self_check"),
         "calls_used": tail.get("calls_used"),
+        "group_id": group_id or None,
         "steps": steps,
     }

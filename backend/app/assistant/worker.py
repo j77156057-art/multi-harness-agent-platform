@@ -197,6 +197,7 @@ class AssistantWorker:
             ),
             budget=self.budget,
             trace_dir=self.trace_dir,
+            group_id=self.group_id,
             self_check=self.self_check,
         )
         question = (

@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -164,3 +167,25 @@ def test_an_artifact_row_without_a_file_is_surfaced(tmp_path):
 
     assert report["artifact_rows_without_file"]["count"] == 1
     assert report["artifact_rows_without_file"]["sample"] == ["T-1.a1"]
+
+
+def test_the_cli_runs_directly_from_its_path(tmp_path):
+    """`python scripts/archive_inventory.py` 直接跑也要能找到 app 包（不靠 cwd）。"""
+    data = tmp_path / "data"
+    database = make_database(data)
+    seed_project(database)
+    script = Path(__file__).resolve().parents[1] / "scripts" / "archive_inventory.py"
+    env = os.environ.copy()
+    env["AP_DATA_DIR"] = str(data)
+
+    proc = subprocess.run(
+        [sys.executable, str(script), "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(tmp_path),
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+    assert report["bundles"] == {"count": 0, "mb": 0.0}

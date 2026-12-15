@@ -281,19 +281,34 @@ function activeProject() {
     const raw = localStorage.getItem('agent-office.active-project.v1');
     const projects = JSON.parse(localStorage.getItem('agent-office.projects.v1') || '[]');
     const hit = (projects || []).find((item) => item && item.id === raw);
-    return hit ? { name: hit.name || hit.id } : null;
+    return hit ? { id: hit.id, name: hit.name || hit.id } : null;
   } catch {
     return null;
   }
 }
 
 async function refresh() {
+  const requested = activeProject();
   const [statusResult, outputsResult] = await Promise.allSettled([
     api('/status'),
     api('/outputs'),
   ]);
+  const current = activeProject();
+  if ((current && current.id) !== (requested && requested.id)) {
+    // 这一轮回来时已经换了项目：旧请求的结果属于上一个项目，丢掉重读当前项目。
+    void refresh();
+    return;
+  }
+  const previousId = state.scope && state.scope.id;
+  state.scope = current;
+  if ((current && current.id) !== previousId) {
+    // 换项目后上一份输出不属于这个项目（尤其读失败时不能保留着挂在 B 的标题下）。
+    state.outputs = [];
+    state.group = null;
+    state.expanded.clear();
+    state.error = null;
+  }
   if (statusResult.status === 'fulfilled') state.status = statusResult.value;
-  state.scope = activeProject();
   if (outputsResult.status === 'fulfilled') {
     state.outputs = outputsResult.value.outputs || [];
     state.group = outputsResult.value.group_id || null;

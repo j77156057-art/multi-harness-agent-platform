@@ -830,3 +830,19 @@ def test_every_step_and_the_final_line_land_in_the_trace(tmp_path):
     assert final_line["status"] == "done"
     assert final_line["token_accounting"].startswith("未记上")
     assert all("taken_at" in line for line in lines[:-1])
+
+
+def test_every_trace_line_carries_the_group_it_belongs_to(tmp_path):
+    client = FakeClient()
+    model = ScriptedModel(
+        [
+            json.dumps({"thought": "查", "tool": "group.tasks"}),
+            _final("答案 [s1]。", ["s1"]),
+            json.dumps({"verdict": "pass"}),
+        ]
+    )
+    result = _loop(tmp_path, model, client, group_id=GROUP).run("问题", [])
+    trace = Path(result["trace"])
+    lines = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert lines, "trace 不能为空"
+    assert {line.get("group_id") for line in lines} == {GROUP}

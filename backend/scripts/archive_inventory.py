@@ -11,9 +11,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+from pathlib import Path
 
-from app.db.connection import Database
-from app.scheduler.archive_report import archive_inventory
+BACKEND = Path(__file__).resolve().parents[1]
+if str(BACKEND) not in sys.path:
+    sys.path.insert(0, str(BACKEND))
+
+from app.db.connection import Database  # noqa: E402
+from app.scheduler.archive_report import archive_inventory  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:

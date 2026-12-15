@@ -180,4 +180,69 @@ check('page one is a value worth restoring (it is what a person chose)', () => {
   assert.deepEqual(readViewState(), { page: 1 });
 });
 
+check('drafts and view state are bucketed per project (switching to an empty B keeps A)', () => {
+  clearDrafts();
+  clearViewState();
+  writeDrafts({ 'chat-draft': 'A 项目写到一半的话' }, 'A');
+  writeViewState({ filter: 'failed', page: 3 }, 'A');
+  // 切到空项目 B：render 的 captureDrafts/persistViewState 会用 B 写空草稿和默认视图
+  writeDrafts({}, 'B');
+  writeViewState({ filter: 'all', page: 1 }, 'B');
+
+  assert.deepEqual(readDrafts('A'), { 'chat-draft': 'A 项目写到一半的话' });
+  assert.deepEqual(readViewState('A'), { filter: 'failed', page: 3 });
+  assert.deepEqual(readDrafts('B'), {});
+  assert.deepEqual(readViewState('B'), { filter: 'all', page: 1 });
+  assert.ok(store.get(DRAFT_KEY).includes('__scopes'));
+  assert.ok(store.get(VIEW_KEY).includes('__scopes'));
+});
+
+check('forgetting or emptying one project leaves the other buckets alone', () => {
+  clearDrafts();
+  writeDrafts({ chat: 'A 的话', 'userkey-label': 'A 的名字' }, 'A');
+  writeDrafts({ chat: 'B 的话' }, 'B');
+  forgetDraft('chat', 'A');
+  assert.deepEqual(readDrafts('A'), { 'userkey-label': 'A 的名字' });
+  assert.deepEqual(readDrafts('B'), { chat: 'B 的话' });
+
+  // A 这一桶只剩凭据/空值时只撤 A，不把整个存储键删掉。
+  writeDrafts({ 'userkey-key': 'placeholder-value' }, 'A');
+  assert.deepEqual(readDrafts('A'), {});
+  assert.deepEqual(readDrafts('B'), { chat: 'B 的话' });
+  assert.ok(store.has(DRAFT_KEY));
+});
+
+check('a legacy single-project record is readable and migrated without clobbering', () => {
+  clearDrafts();
+  store.set(DRAFT_KEY, JSON.stringify({ __scope: 'A', chat: '旧的 A 草稿' }));
+  assert.deepEqual(readDrafts('A'), { chat: '旧的 A 草稿' });
+  assert.deepEqual(readDrafts('B'), {});
+
+  writeDrafts({ chat: 'B 的新草稿' }, 'B');
+  assert.deepEqual(readDrafts('A'), { chat: '旧的 A 草稿' });
+  assert.deepEqual(readDrafts('B'), { chat: 'B 的新草稿' });
+  assert.ok(store.get(DRAFT_KEY).includes('__scopes'));
+
+  // 升级前没有 __scope 的平铺草稿仍能被读到（随后按当前项目写进新桶）。
+  store.set(DRAFT_KEY, JSON.stringify({ chat: '旧的无 scope 草稿' }));
+  assert.deepEqual(readDrafts('A'), { chat: '旧的无 scope 草稿' });
+
+  clearViewState();
+  store.set(VIEW_KEY, JSON.stringify({ __scope: 'A', filter: 'failed' }));
+  assert.deepEqual(readViewState('A'), { filter: 'failed' });
+  assert.deepEqual(readViewState('B'), {});
+  writeViewState({ filter: 'waiting' }, 'B');
+  assert.deepEqual(readViewState('A'), { filter: 'failed' });
+  assert.deepEqual(readViewState('B'), { filter: 'waiting' });
+});
+
+check('writing only unsaveable fields removes only the current bucket', () => {
+  clearDrafts();
+  writeDrafts({ page: 'keep' }, 'A');
+  writeDrafts({ page2: 'keep' }, 'B');
+  writeDrafts({ 'userkey-key': 'secret' }, 'A');
+  assert.deepEqual(readDrafts('A'), {});
+  assert.deepEqual(readDrafts('B'), { page2: 'keep' });
+});
+
 console.log(`session state: ${checks.length}/${checks.length} PASS`);

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -19,6 +20,7 @@ import pytest
 from app.config import settings
 from app.db.connection import Database
 from app.git.repo import run_git
+from app.scheduler import archive_prune as archive_prune_mod
 from app.scheduler.archive_prune import ConversionFailed, convert_bundle, sweep_archive_prune
 from tests.claim_support import make_database, seed_project, seed_task
 
@@ -310,3 +312,85 @@ def test_a_failed_conversion_keeps_the_bundle(tmp_path, monkeypatch):
     assert report.actions == 0
     assert bundle.exists()
     assert "base 不在包里" in report.detail["skipped"][0]["reason"]
+
+
+def test_a_net_zero_commit_is_converted_not_refused(tmp_path):
+    """提交后 revert（= 空 commit）：净 diff 为空，但提交史要留住、不能永远 skipped。"""
+    work = tmp_path / "repo"
+    run_git("init", "--initial-branch", "main", str(work))
+    run_git("config", "user.email", "t@example.com", cwd=work)
+    run_git("config", "user.name", "t", cwd=work)
+    (work / "a.txt").write_text("one\n", encoding="utf-8")
+    run_git("add", "-A", cwd=work)
+    run_git("commit", "-m", "base", cwd=work)
+    base = run_git("rev-parse", "HEAD", cwd=work).stdout.strip()
+    (work / "a.txt").write_text("two\n", encoding="utf-8")
+    run_git("add", "-A", cwd=work)
+    run_git("commit", "-m", "change", cwd=work)
+    run_git("revert", "--no-edit", "HEAD", cwd=work)
+    bundle = tmp_path / "T-10.a1.bundle"
+    run_git("bundle", "create", str(bundle), "main", cwd=work)
+
+    result = convert_bundle(bundle, base_commit=base, status="abandoned")
+
+    assert result["kind"] == "converted"
+    assert result["commits"] == 2
+    assert bundle.with_suffix(".diff").read_bytes() == b""
+    log = bundle.with_suffix(".log").read_text(encoding="utf-8")
+    assert len(log.strip().splitlines()) == 2
+    assert not bundle.with_suffix(".orphan.json").exists()
+
+
+def test_a_healthy_commit_next_to_a_net_zero_commit_still_validates(tmp_path, monkeypatch):
+    """tree 校验没被空 diff 绕过：base tree != tip tree 时仍拒绝。"""
+    work = tmp_path / "repo"
+    run_git("init", "--initial-branch", "main", str(work))
+    run_git("config", "user.email", "t@example.com", cwd=work)
+    run_git("config", "user.name", "t", cwd=work)
+    (work / "a.txt").write_text("one\n", encoding="utf-8")
+    run_git("add", "-A", cwd=work)
+    run_git("commit", "-m", "base", cwd=work)
+    base = run_git("rev-parse", "HEAD", cwd=work).stdout.strip()
+    (work / "a.txt").write_text("two\n", encoding="utf-8")
+    run_git("add", "-A", cwd=work)
+    run_git("commit", "-m", "change", cwd=work)
+    bundle = tmp_path / "T-11.a1.bundle"
+    run_git("bundle", "create", str(bundle), "main", cwd=work)
+
+    real_git = archive_prune_mod._git
+
+    def fake_git(args, cwd):
+        if args[:1] == ["diff"]:
+            # 模拟 diff 输出被外部配置/损坏吃掉，但 commits>0、tree 不同
+            return subprocess.CompletedProcess(["git", *args], 0, b"", b"")
+        return real_git(args, cwd)
+
+    monkeypatch.setattr(archive_prune_mod, "_git", fake_git)
+    with pytest.raises(ConversionFailed, match="校验不一致"):
+        convert_bundle(bundle, base_commit=base, status="abandoned")
+
+
+def test_a_failed_rev_list_is_not_treated_as_zero_commits(tmp_path, monkeypatch):
+    _work, base, _tip, bundle = _repo_with_commit(tmp_path, extra_commit=True)
+    real_git = archive_prune_mod._git
+
+    def fake_git(args, cwd):
+        if args[:1] == ["rev-list"]:
+            return subprocess.CompletedProcess(["git", *args], 128, b"", b"fatal: broken history")
+        return real_git(args, cwd)
+
+    monkeypatch.setattr(archive_prune_mod, "_git", fake_git)
+    with pytest.raises(ConversionFailed, match="rev-list"):
+        convert_bundle(bundle, base_commit=base, status="abandoned")
+    assert not bundle.with_suffix(".orphan.json").exists()
+
+
+def test_conversion_accepts_a_relative_bundle_path(tmp_path, monkeypatch):
+    _work, base, _tip, bundle = _repo_with_commit(tmp_path, extra_commit=True)
+    monkeypatch.chdir(tmp_path)
+
+    result = convert_bundle(Path(bundle.name), base_commit=base, status="abandoned")
+
+    assert result["kind"] == "converted"
+    assert Path(result["outputs"][0]).exists()
+    assert Path(result["outputs"][0]).is_absolute()

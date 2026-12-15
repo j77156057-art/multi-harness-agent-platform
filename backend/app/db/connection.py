@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -482,3 +482,24 @@ class Database:
         with self.connect() as conn:
             conn.execute("PRAGMA query_only=ON")
             return list(conn.execute(sql, parameters).fetchall())
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """一次只读连接上的**同一份 WAL 快照**：多条 SELECT 不会看到中途提交。
+
+        ``read()`` 每次开一条新连接；一个响应里要拼计数与明细时，两次查询之间
+        的并发写入会让同一个响应自相矛盾（账本 ``books`` 曾出现 ``total=1`` 却
+        列出 2 条）。WAL 下延迟事务在第一条 SELECT 时固定快照，之后的读写不会
+        改变这条连接看到的世界；退出时 rollback（读事务不写盘）并关闭。
+        """
+        conn = self._open_connection()
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                with suppress(sqlite3.Error):
+                    conn.rollback()
+        finally:
+            conn.close()

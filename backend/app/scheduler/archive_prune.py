@@ -74,6 +74,9 @@ def convert_bundle(
     返回写了哪些产物的描述。任何一步不满足就抛 :class:`ConversionFailed`，
     调用方据此跳过删除。
     """
+    # 相对路径不能直接传给带 cwd 的 git：cwd=bundle.parent 后，相对 bundle 路径
+    # 会相对新的 cwd 再解析一次（例如 data/archives/x.bundle → 找不到）。先绝对化。
+    bundle = Path(bundle).resolve()
     heads = _git(["bundle", "list-heads", str(bundle)], bundle.parent)
     lines = [line for line in heads.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
     if not lines:
@@ -90,8 +93,11 @@ def convert_bundle(
         if not has_base:
             raise ConversionFailed("base 不在包里，无法算出这次 attempt 改了什么")
 
-        count = _git(["rev-list", "--count", f"{base_commit}..refs/tip"], work)
-        commits = int(count.stdout.decode().strip() or 0) if count.returncode == 0 else 0
+        count = _must(_git(["rev-list", "--count", f"{base_commit}..refs/tip"], work), "rev-list")
+        try:
+            commits = int(count.stdout.decode().strip() or "0")
+        except ValueError as exc:
+            raise ConversionFailed("无法解析 base..tip 的提交数") from exc
         if commits == 0:
             meta = {
                 "attempt": bundle.stem,
@@ -120,22 +126,23 @@ def convert_bundle(
             ),
             "log",
         ).stdout
-        if not diff.strip():
-            raise ConversionFailed("diff 为空，但提交数不为 0")
 
         # 校验：把 diff 落到 base 的 index 上，结果必须与 tip 的 tree 完全一致。
+        # 净改动为空的提交（空 commit / 提交后再 revert）diff 是空串：没有要
+        # apply 的内容，但仍要验证 base 的 tree == tip 的 tree，再保留 .log。
         _must(_git(["read-tree", base_commit], work), "read-tree")
-        applied = subprocess.run(
-            ["git", "apply", "--cached", "--binary", "-"],
-            cwd=str(work),
-            input=diff,
-            capture_output=True,
-        )
-        if applied.returncode != 0:
-            raise ConversionFailed(
-                "diff 无法应用到 base："
-                + applied.stderr.decode("utf-8", errors="replace").strip()[:200]
+        if diff:
+            applied = subprocess.run(
+                ["git", "apply", "--cached", "--binary", "-"],
+                cwd=str(work),
+                input=diff,
+                capture_output=True,
             )
+            if applied.returncode != 0:
+                raise ConversionFailed(
+                    "diff 无法应用到 base："
+                    + applied.stderr.decode("utf-8", errors="replace").strip()[:200]
+                )
         rebuilt = _must(_git(["write-tree"], work), "write-tree").stdout.decode().strip()
         expected = (
             _must(_git(["rev-parse", "refs/tip^{tree}"], work), "rev-parse tip tree")
