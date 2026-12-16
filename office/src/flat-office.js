@@ -9134,7 +9134,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
         offline: state.availability.length - online,
       });
       const failed = (error) => ({ __error: String((error && error.message) || error) });
-      const [pool, plan, messages, runs, live, roster] = await Promise.all([
+      const [pool, plan, messages, live, roster, runs] = await Promise.all([
         probed ? Promise.resolve(probed) : api('/pool').catch(failed),
         api('/plan').catch(failed),
         api('/messages?since_seq=0&limit=500').catch(failed),

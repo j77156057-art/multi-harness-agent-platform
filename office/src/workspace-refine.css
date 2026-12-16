@@ -1,0 +1,2102 @@
+/* 工作台（项目任务页）的一次小改：去掉卡片和胶囊的堆叠，回到纸张与铅字的读感。
+ *
+ * 只改视觉层，不动 DOM、交互、接口和文案；所有选择器都限定在
+ * .ao-workspace.flat-office 之内，由 main.js 排在 moyu-theme.css 之后加载。
+ * 改动集中在：
+ *   · 页头：衬线项目名 + 细线分隔的计数，不再是一排小方盒；
+ *   · 筛选条：回归文字页签 + 陶土橙细下划线，不做圆角药丸；
+ *   · 按人归堆：组头去掉灰底框，改一条横线；任务行去掉整张卡片，只留行距、
+ *     细分隔线与悬停纸色；
+ *   · 右栏：卡片改成用细线分段的小节，标题用衬线，减少“组件感”。
+ */
+
+/* ---------------------------------------------------------------- 页头 */
+
+.ao-workspace.flat-office .flat-head {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px 28px;
+  padding: 22px 28px 18px;
+  background: var(--ao-surface);
+  border-bottom: 1px solid var(--ao-border);
+}
+
+.ao-workspace.flat-office .flat-head-main {
+  grid-row: 1 / 3;
+  gap: 4px;
+}
+
+.ao-workspace.flat-office .flat-head h1 {
+  margin: 0;
+  color: var(--ao-text);
+  font-family: var(--ao-display);
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.03em;
+}
+
+.ao-workspace.flat-office .flat-head-main p.flat-guide {
+  max-width: 62ch;
+  color: var(--ao-text-soft);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.ao-workspace.flat-office .flat-head-main p.flat-guide b {
+  color: var(--ao-text);
+  font-weight: 650;
+}
+
+.ao-workspace.flat-office .flat-head-main p.flat-today {
+  margin-top: 2px;
+  padding-left: 10px;
+  border-left: 1px solid var(--ao-border-strong);
+  color: var(--ao-text-faint);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+/* 计数从「一排小卡片」收成「一组数字」，靠细竖线分隔。 */
+.ao-workspace.flat-office .flat-counts {
+  grid-column: 2;
+  grid-row: 2;
+  align-self: end;
+  gap: 0;
+  margin: 0;
+}
+
+.ao-workspace.flat-office .flat-counts li,
+.ao-workspace.flat-office .flat-counts li.has-value,
+.ao-workspace.flat-office .flat-counts li.is-review.has-value,
+.ao-workspace.flat-office .flat-counts li.is-failed.has-value {
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: flex-start;
+  gap: 1px;
+  min-width: 72px;
+  padding: 0 16px !important;
+  border: 0 !important;
+  border-left: 1px solid var(--ao-border) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none;
+}
+
+.ao-workspace.flat-office .flat-counts li:first-child {
+  padding-left: 0 !important;
+  border-left: 0 !important;
+}
+
+.ao-workspace.flat-office .flat-counts li span {
+  color: var(--ao-text-faint);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+
+.ao-workspace.flat-office .flat-counts li b {
+  color: var(--ao-text);
+  font-family: var(--ao-display);
+  font-size: 25px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+}
+
+.ao-workspace.flat-office .flat-counts li.is-review b { color: var(--ao-warn); }
+.ao-workspace.flat-office .flat-counts li.is-failed b { color: var(--ao-bad); }
+
+.ao-workspace.flat-office .flat-source {
+  grid-column: 2;
+  grid-row: 1;
+  align-self: start;
+  justify-self: end;
+  margin: 0;
+  color: var(--ao-text-faint);
+  font-size: 11px;
+}
+
+.ao-workspace.flat-office .flat-source select {
+  min-height: 0;
+  padding: 2px 2px;
+  border: 0;
+  border-bottom: 1px solid var(--ao-border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-size: 11.5px;
+}
+
+/* ---------------------------------------------------------------- 任务区 */
+
+.ao-workspace.flat-office .flat-tasks {
+  gap: 0;
+  padding: 18px 24px 22px;
+}
+
+.ao-workspace.flat-office .flat-taskbar {
+  gap: 8px 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--ao-border);
+}
+
+/* 筛选：文字页签 + 细下划线（不铺底色）。 */
+.ao-workspace.flat-office .flat-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  width: auto;
+  background: transparent;
+}
+
+.ao-workspace.flat-office .flat-filters button {
+  padding: 5px 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-size: 12.5px;
+}
+
+.ao-workspace.flat-office .flat-filters button:hover {
+  background: transparent;
+  color: var(--ao-text);
+}
+
+.ao-workspace.flat-office .flat-filters button[aria-pressed="true"] {
+  border-color: transparent;
+  border-bottom-color: var(--ao-accent);
+  background: transparent;
+  color: var(--ao-text);
+  font-weight: 650;
+}
+
+.ao-workspace.flat-office .flat-tools {
+  margin-top: 12px;
+  gap: 8px 14px;
+}
+
+.ao-workspace.flat-office .flat-sort {
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+}
+
+.ao-workspace.flat-office .flat-sort select {
+  padding: 2px 2px;
+  border: 0;
+  border-bottom: 1px solid var(--ao-border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-size: 12px;
+}
+
+/* 按人归堆：组头是「署名 + 一条线」，不是灰底标题栏。 */
+.ao-workspace.flat-office .flat-group {
+  gap: 0;
+  margin-top: 22px;
+}
+
+.ao-workspace.flat-office .flat-group:first-of-type {
+  margin-top: 14px;
+}
+
+.ao-workspace.flat-office .flat-group-head {
+  align-items: baseline;
+  gap: 8px;
+  padding: 0 2px 9px;
+  border: 0;
+  border-bottom: 1px solid var(--ao-border-strong);
+  border-radius: 0;
+  background: transparent;
+}
+
+.ao-workspace.flat-office .flat-group-name {
+  color: var(--ao-text);
+  font-family: var(--ao-display);
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.ao-workspace.flat-office .flat-group-mood,
+.ao-workspace.flat-office .flat-group-mood.is-busy,
+.ao-workspace.flat-office .flat-group-mood.is-waiting,
+.ao-workspace.flat-office .flat-group-mood.is-idle {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.ao-workspace.flat-office .flat-group-mood.is-busy { color: var(--ao-live-ink); }
+.ao-workspace.flat-office .flat-group-mood.is-waiting { color: var(--ao-warn-ink); }
+.ao-workspace.flat-office .flat-group-mood.is-idle { color: var(--ao-text-faint); }
+
+.ao-workspace.flat-office .flat-group-facts {
+  margin-left: auto;
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+}
+
+.ao-workspace.flat-office .flat-group-body {
+  gap: 0;
+  padding-left: 0;
+}
+
+/* 任务行：去掉整张卡片，用行距、细线与悬停纸色区分。 */
+.ao-workspace.flat-office .flat-main > .flat-tasks .flat-task {
+  padding: 13px 4px 13px 16px;
+  border: 0;
+  border-left: 2px solid transparent;
+  border-bottom: 1px solid var(--ao-line-soft);
+  border-radius: 0;
+  background: transparent;
+  gap: 3px 12px;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-tasks .flat-task:hover {
+  border-bottom-color: var(--ao-line-soft);
+  background: #faf7f1;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-tasks .flat-task.is-selected {
+  border-left-color: var(--ao-accent);
+  background: var(--ao-paper);
+}
+
+/* 状态：小圆点 + 文字，去掉胶囊底色（颜色只在圆点和字上）。 */
+.ao-workspace.flat-office .flat-chip,
+.ao-workspace.flat-office .flat-chip-ready,
+.ao-workspace.flat-office .flat-chip-queued,
+.ao-workspace.flat-office .flat-chip-draft,
+.ao-workspace.flat-office .flat-chip-claimed,
+.ao-workspace.flat-office .flat-chip-in_progress,
+.ao-workspace.flat-office .flat-chip-verifying,
+.ao-workspace.flat-office .flat-chip-awaiting_review,
+.ao-workspace.flat-office .flat-chip-changes_requested,
+.ao-workspace.flat-office .flat-chip-escalated,
+.ao-workspace.flat-office .flat-chip-awaiting_human,
+.ao-workspace.flat-office .flat-chip-abandoned,
+.ao-workspace.flat-office .flat-chip-stale,
+.ao-workspace.flat-office .flat-chip-cancelled,
+.ao-workspace.flat-office .flat-chip-merged,
+.ao-workspace.flat-office .flat-chip-approved {
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.ao-workspace.flat-office .flat-chip::before {
+  width: 6px;
+  height: 6px;
+  border: 0;
+  box-shadow: none;
+}
+
+.ao-workspace.flat-office .flat-chip-ready,
+.ao-workspace.flat-office .flat-chip-queued,
+.ao-workspace.flat-office .flat-chip-draft { color: var(--ao-text-faint); }
+
+.ao-workspace.flat-office .flat-chip-claimed,
+.ao-workspace.flat-office .flat-chip-in_progress,
+.ao-workspace.flat-office .flat-chip-verifying { color: var(--ao-accent-ink); }
+
+.ao-workspace.flat-office .flat-chip-awaiting_review,
+.ao-workspace.flat-office .flat-chip-changes_requested,
+.ao-workspace.flat-office .flat-chip-escalated,
+.ao-workspace.flat-office .flat-chip-awaiting_human { color: var(--ao-warn-ink); }
+
+.ao-workspace.flat-office .flat-chip-abandoned,
+.ao-workspace.flat-office .flat-chip-stale,
+.ao-workspace.flat-office .flat-chip-cancelled { color: var(--ao-bad-ink); }
+
+.ao-workspace.flat-office .flat-chip-merged,
+.ao-workspace.flat-office .flat-chip-approved { color: var(--ao-live-ink); }
+
+.ao-workspace.flat-office .flat-task-title {
+  color: var(--ao-text);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: -0.005em;
+}
+
+.ao-workspace.flat-office .flat-task-sub {
+  color: var(--ao-text-faint);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ao-workspace.flat-office .flat-task-meta {
+  color: var(--ao-text-soft);
+  font-size: 11.5px;
+}
+
+.ao-workspace.flat-office .flat-task-foot {
+  color: var(--ao-text-faint);
+  font-size: 11px;
+}
+
+.ao-workspace.flat-office .flat-pulse {
+  background: var(--ao-accent);
+  box-shadow: 0 0 0 0 rgba(176, 68, 43, 0.4);
+}
+
+.ao-workspace.flat-office .flat-pager {
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ao-border);
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+}
+
+.ao-workspace.flat-office .flat-pager button {
+  padding: 3px 9px;
+  border: 1px solid var(--ao-border);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-size: 11.5px;
+}
+
+/* ---------------------------------------------------------------- 右栏 */
+
+.ao-workspace.flat-office .flat-rail {
+  gap: 0;
+  padding: 20px 20px 28px;
+  border-left: 1px solid var(--ao-border);
+  background: #fbfaf6;
+}
+
+/* 头部：小标题 + 一个主数字 + 一项分栏统计，收掉 2px 墨线和 52px 大字。 */
+.ao-workspace.flat-office .flat-rail-head {
+  margin: 0 0 16px;
+  padding: 0 0 14px;
+  border-bottom: 1px solid var(--ao-border);
+}
+
+.ao-workspace.flat-office .flat-rail-head > p {
+  margin: 0;
+  color: var(--ao-text-faint);
+  font-family: inherit;
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+}
+
+.ao-workspace.flat-office .flat-rail-lead {
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.ao-workspace.flat-office .flat-rail-lead strong {
+  color: var(--ao-text);
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+}
+
+.ao-workspace.flat-office .flat-rail-lead.has-value strong {
+  color: var(--ao-accent-ink);
+}
+
+.ao-workspace.flat-office .flat-rail-lead span {
+  color: var(--ao-text-faint);
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-rail-ledger {
+  gap: 0;
+  margin: 12px 0 0;
+  padding: 10px 0 0;
+  border-top: 1px solid var(--ao-line-soft);
+}
+
+.ao-workspace.flat-office .flat-rail-ledger li {
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: 6px;
+  padding-left: 0;
+  border-left: 0;
+}
+
+.ao-workspace.flat-office .flat-rail-ledger span {
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+}
+
+.ao-workspace.flat-office .flat-rail-ledger b {
+  color: var(--ao-text);
+  font-family: var(--ao-display);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+/* 每张卡是一条细线分隔的小节：衬线标题、淡图标、正文行距放松。 */
+.ao-workspace.flat-office .flat-rail .flat-card {
+  margin: 0;
+  padding: 14px 0 10px;
+  border: 0;
+  border-top: 1px solid var(--ao-border);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card h3 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0 0 7px;
+  color: var(--ao-text);
+  font-family: var(--ao-display);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card h3 .flat-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--ao-text-faint);
+  opacity: 0.85;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card p {
+  margin: 0 0 5px;
+  color: var(--ao-text-soft);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card p b {
+  color: var(--ao-text);
+  font-weight: 650;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card .flat-note,
+.ao-workspace.flat-office .flat-rail .flat-card .flat-empty {
+  color: var(--ao-text-faint);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+/* 入口收成文字链（沿用「查看… →」的写法），不再每张卡摆一排描边按钮。 */
+.ao-workspace.flat-office .flat-rail .flat-card > button,
+.ao-workspace.flat-office .flat-rail .flat-card-fold > button,
+.ao-workspace.flat-office .flat-rail .flat-card .flat-inline-actions button,
+.ao-workspace.flat-office .flat-rail .flat-card-members .flat-list button {
+  display: inline;
+  min-height: 0;
+  margin: 8px 14px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-accent-ink);
+  font: inherit;
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card > button:hover,
+.ao-workspace.flat-office .flat-rail .flat-card-fold > button:hover,
+.ao-workspace.flat-office .flat-rail .flat-card .flat-inline-actions button:hover,
+.ao-workspace.flat-office .flat-rail .flat-card-members .flat-list button:hover {
+  border: 0;
+  background: transparent;
+  color: var(--ao-accent-hover);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* 等你处理：去掉整块暖底框和内部小卡片，改成一行一行的事。 */
+.ao-workspace.flat-office .flat-rail .flat-card-waiting {
+  padding: 14px 0 8px;
+  border: 0;
+  border-top: 1px solid var(--ao-border);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-waiting-list {
+  gap: 0;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-waiting-list button {
+  min-height: 0;
+  padding: 8px 0;
+  border: 0;
+  border-bottom: 1px solid var(--ao-line-soft);
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-waiting-list li:last-child button {
+  border-bottom: 0;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-waiting-list button:hover {
+  border-bottom-color: var(--ao-line-soft);
+  background: transparent;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-waiting-list button:hover b {
+  color: var(--ao-accent-ink);
+}
+
+.ao-workspace.flat-office .flat-rail .flat-waiting-list b {
+  color: var(--ao-text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-waiting-list span {
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+/* 平台需要你确认 / 故障提示：保留一点强调，但只是一道左侧细线，不是色块。 */
+.ao-workspace.flat-office .flat-rail .flat-card-ask,
+.ao-workspace.flat-office .flat-rail .flat-card-trouble {
+  padding: 14px 0 10px 13px;
+  border: 0;
+  border-top: 1px solid var(--ao-border);
+  border-left: 2px solid var(--ao-accent);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-ask .flat-dialog-actions {
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-ask .flat-dialog-actions button {
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 1px solid var(--ao-border);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-ask .flat-dialog-actions button[data-act="approve-user-key"] {
+  border-color: #e7d3c3;
+  color: var(--ao-accent-ink);
+}
+
+/* 「平台需要你确认」里原本还有一层带底色的小框，一并收掉。 */
+.ao-workspace.flat-office .flat-rail .flat-card-ask .flat-userkey-ask {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-ask .flat-userkey-ask p {
+  color: var(--ao-text-soft);
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-ask .flat-userkey-ask p b {
+  color: var(--ao-text);
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-ask .flat-userkey-ask p.flat-note {
+  color: var(--ao-text-faint);
+}
+
+/* 待批准方案：同样是一道左线，只有「批准」是主按钮。 */
+.ao-workspace.flat-office .flat-rail .flat-card.flat-card-plan {
+  padding: 14px 0 10px 13px;
+  border: 0;
+  border-top: 1px solid var(--ao-border);
+  border-left: 2px solid var(--ao-accent);
+  border-radius: 0;
+  background: transparent;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-kicker {
+  margin: 0 0 5px !important;
+  color: var(--ao-accent-ink) !important;
+  font-family: inherit;
+  font-size: 11px !important;
+  letter-spacing: 0.02em;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card.flat-card-plan > button {
+  min-height: 28px;
+  margin: 8px 10px 0 0;
+  padding: 4px 10px;
+  border: 1px solid var(--ao-border);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card.flat-card-plan > button[data-act="approve-plan"] {
+  border-color: var(--ao-accent-ink);
+  background: var(--ao-accent-ink);
+  color: var(--ao-on-accent);
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card.flat-card-plan > button:hover {
+  border-color: var(--ao-border-strong);
+  background: #faf7f1;
+  color: var(--ao-text);
+  text-decoration: none;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card.flat-card-plan > button[data-act="approve-plan"]:hover {
+  border-color: var(--ao-accent-hover);
+  background: var(--ao-accent-hover);
+  color: var(--ao-on-accent);
+}
+
+/* 可折叠的小节（账本 / CLI / 额度池 / 成员）：摘要行自己就是标题。 */
+.ao-workspace.flat-office .flat-rail .flat-card-fold > details > summary {
+  gap: 7px;
+  padding: 0;
+  color: var(--ao-text);
+  font-family: var(--ao-display);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-fold > details > summary:hover {
+  background: transparent;
+  color: var(--ao-accent-ink);
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-fold > details > summary .flat-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--ao-text-faint);
+  opacity: 0.85;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-fold > details > summary::after {
+  color: var(--ao-text-faint);
+  font-size: 10px;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-fold > details > *:not(summary) {
+  margin-left: 0;
+  margin-right: 0;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-fold > details > *:not(summary):last-child {
+  margin-bottom: 0;
+}
+
+/* 账本：条目状态回到「小字 + 状态色」，不再是三色胶囊。 */
+.ao-workspace.flat-office .flat-rail .flat-card-ledger .flat-icon {
+  color: var(--ao-text-faint);
+}
+
+.ao-workspace.flat-office .flat-rail .flat-ledger-head b {
+  color: var(--ao-text);
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-ledger-head span {
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-list .flat-ledger-tag {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent !important;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-list .flat-ledger-tag.is-doing {
+  color: var(--ao-accent-ink);
+}
+
+.ao-workspace.flat-office .flat-rail .flat-list .flat-ledger-tag.is-partial {
+  color: var(--ao-warn-ink);
+}
+
+.ao-workspace.flat-office .flat-rail .flat-list .flat-ledger-tag.is-dropped {
+  color: var(--ao-bad-ink);
+}
+
+.ao-workspace.flat-office .flat-rail .flat-list .flat-ledger-reason {
+  border-left-color: var(--ao-border);
+  color: var(--ao-text-faint);
+}
+
+/* 成员求助：每条一行，而「已解决」是行内文字链。 */
+.ao-workspace.flat-office .flat-rail .flat-card-members .flat-list li {
+  padding: 7px 0;
+  border-bottom: 1px solid var(--ao-line-soft);
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-members .flat-list li:last-child {
+  border-bottom: 0;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-members .flat-list b {
+  color: var(--ao-text);
+  font-size: 12.5px;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-card-members .flat-list span {
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+}
+
+/* 安装清单 / 额度池：里面的小卡片也一并收平。 */
+.ao-workspace.flat-office .flat-rail .flat-inventory,
+.ao-workspace.flat-office .flat-rail .flat-pool-item {
+  margin: 0;
+  padding: 9px 0;
+  border: 0;
+  border-top: 1px solid var(--ao-line-soft);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-pool-item:first-of-type {
+  border-top: 0;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-cmd {
+  border-color: var(--ao-line-soft);
+  border-radius: 3px;
+  background: #fbfaf6;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-gauge {
+  height: 6px;
+  border: 0;
+  border-radius: 0;
+  background: #f1efe9;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-gauge i {
+  background: var(--ao-accent);
+}
+
+.ao-workspace.flat-office .flat-rail .flat-tier {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 11px;
+}
+
+.ao-workspace.flat-office .flat-rail .flat-tier-free {
+  color: var(--ao-live-ink);
+}
+
+.ao-workspace.flat-office .flat-rail .flat-tier-reserve {
+  color: var(--ao-warn-ink);
+}
+
+.ao-workspace.flat-office .flat-rail .flat-tier-metered {
+  color: var(--ao-text-soft);
+}
+
+/* ---------------------------------------------------------------- 详情页 */
+
+.ao-workspace.flat-office .flat-detail {
+  padding: 18px 24px 30px;
+}
+
+/* 返回：退成一条文字链，不再是一个描边按钮。 */
+.ao-workspace.flat-office .flat-back {
+  min-height: 0;
+  margin: 0 0 12px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-text-faint);
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-back:hover {
+  background: transparent;
+  color: var(--ao-accent-ink);
+}
+
+/* 任务切换：横向文字页签 + 细下划线（和任务表的筛选同一种语法）。 */
+.ao-workspace.flat-office .flat-switcher {
+  margin: 0 0 18px;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--ao-border);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ao-workspace.flat-office .flat-switcher .flat-note {
+  margin: 0 0 6px;
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+}
+
+.ao-workspace.flat-office .flat-switcher-row {
+  gap: 0 20px;
+}
+
+.ao-workspace.flat-office .flat-switch {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  max-width: 280px;
+  margin-bottom: -1px;
+  padding: 6px 0 9px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+}
+
+.ao-workspace.flat-office .flat-switch:hover {
+  border-bottom-color: var(--ao-border-strong);
+  background: transparent;
+}
+
+.ao-workspace.flat-office .flat-switch.is-on {
+  border-bottom-color: var(--ao-accent);
+  background: transparent;
+  color: var(--ao-text);
+}
+
+.ao-workspace.flat-office .flat-switch b {
+  color: var(--ao-text-soft);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ao-workspace.flat-office .flat-switch.is-on b {
+  color: var(--ao-text);
+}
+
+.ao-workspace.flat-office .flat-switch span {
+  color: var(--ao-text-faint);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.ao-workspace.flat-office .flat-switch.is-on span {
+  color: var(--ao-accent-ink);
+}
+
+/* 标题区：衬线大标题，状态点+文字，动作用小方钮收在右侧。 */
+.ao-workspace.flat-office .flat-detail-head {
+  gap: 12px 24px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--ao-border);
+}
+
+.ao-workspace.flat-office .flat-detail-head h2 {
+  margin: 6px 0 4px;
+  color: var(--ao-text);
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.32;
+  letter-spacing: -0.025em;
+}
+
+.ao-workspace.flat-office .flat-detail-sub {
+  color: var(--ao-text-faint);
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-summary {
+  margin: 4px 0 4px;
+  color: var(--ao-text-soft);
+  font-size: 13.5px;
+  line-height: 1.7;
+}
+
+.ao-workspace.flat-office .flat-mono {
+  color: var(--ao-text-faint);
+  font-size: 11px;
+}
+
+.ao-workspace.flat-office .flat-detail-actions {
+  gap: 6px;
+}
+
+.ao-workspace.flat-office .flat-detail-actions button {
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--ao-border);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-detail-actions button:hover {
+  border-color: var(--ao-border-strong);
+  background: #faf7f1;
+  color: var(--ao-text);
+}
+
+/* 每一节：章标题回归衬线、去掉左侧竖条，节与节只留一条细线和留白。 */
+.ao-workspace.flat-office .flat-detail > .flat-spec {
+  margin-top: 0;
+  padding: 18px 0;
+  border-bottom: 1px solid var(--ao-line-soft);
+}
+
+.ao-workspace.flat-office .flat-detail > .flat-spec:last-of-type {
+  border-bottom: 0;
+}
+
+.ao-workspace.flat-office .flat-detail > .flat-spec h3 {
+  margin: 0 0 10px;
+  padding-left: 0;
+  border-left: 0;
+  color: var(--ao-text);
+  font-family: var(--ao-display);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.ao-workspace.flat-office .flat-detail > .flat-spec h4 {
+  margin: 14px 0 6px;
+  color: var(--ao-text-soft);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.ao-workspace.flat-office .flat-detail > .flat-spec p {
+  margin: 0 0 6px;
+  color: var(--ao-text);
+  font-size: 13px;
+  line-height: 1.75;
+}
+
+.ao-workspace.flat-office .flat-detail > .flat-spec .flat-note {
+  color: var(--ao-text-faint);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-empty {
+  color: var(--ao-text-faint);
+  font-size: 12.5px;
+}
+
+.ao-workspace.flat-office .flat-detail > .flat-spec ul {
+  padding-left: 18px;
+  color: var(--ao-text-soft);
+  font-size: 12.5px;
+  line-height: 1.8;
+}
+
+.ao-workspace.flat-office .flat-detail > .flat-spec code {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-size: 11.5px;
+}
+
+/* 来源与交接 / 运行输出：不再套卡片，跟着正文的分节走。 */
+.ao-workspace.flat-office .flat-detail > .flat-lineage,
+.ao-workspace.flat-office .flat-detail > .flat-live,
+.ao-workspace.flat-office .flat-detail > .flat-fail-log {
+  margin: 0;
+  padding: 18px 0;
+  border: 0;
+  border-bottom: 1px solid var(--ao-line-soft);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ao-workspace.flat-office .flat-detail > .flat-live .flat-live-stamp {
+  margin: 0 0 8px;
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+}
+
+.ao-workspace.flat-office .flat-detail > .flat-live .flat-live-steps {
+  gap: 0;
+}
+
+.ao-workspace.flat-office .flat-detail > .flat-live .flat-live-steps li {
+  padding: 6px 0 6px 12px;
+  border-left: 1px solid var(--ao-border-strong);
+  border-radius: 0;
+  background: transparent;
+}
+
+.ao-workspace.flat-office .flat-detail > .flat-live .flat-live-steps li span {
+  color: var(--ao-text-soft);
+  font-size: 11.5px;
+}
+
+.ao-workspace.flat-office .flat-detail > .flat-fail-log h3 {
+  color: var(--ao-bad-ink);
+}
+
+/* 来路：链上节点退成等宽文字，当前项只留强调色。 */
+.ao-workspace.flat-office .flat-detail .flat-chain {
+  gap: 4px 6px;
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-node {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-family: inherit;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-node.is-current {
+  border: 0;
+  background: transparent;
+  color: var(--ao-accent-ink);
+  font-weight: 650;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-arrow {
+  color: var(--ao-text-faint);
+  font-size: 9px;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-attempts {
+  gap: 0;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-attempts li {
+  grid-template-columns: 52px minmax(96px, 0.8fr) minmax(0, 1.4fr) 136px;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--ao-line-soft);
+}
+
+.ao-workspace.flat-office .flat-detail .flat-attempts li:last-child {
+  border-bottom: 0;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-attempt-at {
+  grid-column: auto;
+  text-align: right;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-attempt-no {
+  color: var(--ao-text-soft);
+}
+
+.ao-workspace.flat-office .flat-detail .flat-attempt-outcome {
+  color: var(--ao-text-soft);
+}
+
+/* 候选经验：每条一行纸上的记录，不再是带阴影的小卡片。 */
+.ao-workspace.flat-office .flat-detail .flat-experience-switch {
+  margin: 12px 0;
+  padding: 10px 0;
+  border: 0;
+  border-top: 1px solid var(--ao-line-soft);
+  border-bottom: 1px solid var(--ao-line-soft);
+  border-radius: 0;
+  background: transparent;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-experience-list {
+  gap: 0;
+  margin-top: 0;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-experience {
+  padding: 14px 0;
+  border: 0;
+  border-top: 1px solid var(--ao-line-soft);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-experience:first-child {
+  border-top: 0;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-experience dl {
+  gap: 4px;
+  margin: 8px 0;
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-experience dt {
+  color: var(--ao-text-faint);
+}
+
+.ao-workspace.flat-office .flat-detail .flat-experience dd {
+  color: var(--ao-text-soft);
+}
+
+.ao-workspace.flat-office .flat-detail .flat-experience-head button,
+.ao-workspace.flat-office .flat-detail .flat-experience-switch button,
+.ao-workspace.flat-office .flat-detail .flat-experience-actions button,
+.ao-workspace.flat-office .flat-detail .flat-experience-error button,
+.ao-workspace.flat-office .flat-detail .flat-experience-load {
+  min-height: 28px;
+  padding: 3px 10px;
+  border: 1px solid var(--ao-border);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-experience-head button:hover,
+.ao-workspace.flat-office .flat-detail .flat-experience-switch button:hover,
+.ao-workspace.flat-office .flat-detail .flat-experience-actions button:hover,
+.ao-workspace.flat-office .flat-detail .flat-experience-error button:hover,
+.ao-workspace.flat-office .flat-detail .flat-experience-load:hover {
+  border-color: var(--ao-border-strong);
+  background: #faf7f1;
+  color: var(--ao-text);
+}
+
+.ao-workspace.flat-office .flat-detail .flat-experience-actions button[data-decision="confirm"] {
+  border-color: #e7d3c3;
+  color: var(--ao-accent-ink);
+}
+
+/* 动作记录：每条事件是一行细线，展开按钮退回文字链接。 */
+.ao-workspace.flat-office .flat-detail .flat-events {
+  gap: 0;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-event {
+  border-bottom: 1px solid var(--ao-line-soft);
+}
+
+.ao-workspace.flat-office .flat-detail .flat-event > details > summary {
+  grid-template-columns: 12px 82px minmax(96px, auto) minmax(0, 1fr);
+  gap: 4px 10px;
+  padding: 9px 0;
+  font-size: 12.5px;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-event summary em {
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-event-jump {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-accent-ink);
+  font-size: 11.5px;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-event-jump:hover {
+  text-decoration: underline;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-event-payload {
+  margin: 0 0 10px 26px;
+  padding: 8px 12px;
+  border-left: 1px solid var(--ao-border);
+  font-size: 11.5px;
+}
+
+/* 输出块：暖纸底、细边，安静地待在正文里。 */
+.ao-workspace.flat-office .flat-detail .flat-output,
+.ao-workspace.flat-office .flat-detail .outputs-raw {
+  border: 1px solid var(--ao-line-soft);
+  border-radius: 3px;
+  background: #fbfaf6;
+  color: var(--ao-text-soft);
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+
+.ao-workspace.flat-office .flat-detail .outputs-more-block > summary {
+  color: var(--ao-accent-ink);
+  font-size: 12px;
+}
+
+/* 「管理员审过了 / 这条活定给了谁」里的输入与按钮。 */
+.ao-workspace.flat-office .flat-detail .flat-alloc-reason {
+  margin: 12px 0 6px;
+  color: var(--ao-text-soft);
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-alloc-reason input {
+  margin-top: 5px;
+  padding: 6px 8px;
+  border: 1px solid var(--ao-border);
+  border-radius: 3px;
+  background: var(--ao-surface);
+  color: var(--ao-text);
+  font-size: 12.5px;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-alert-pick button {
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--ao-border);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-alert-pick button:hover {
+  border-color: var(--ao-border-strong);
+  background: #faf7f1;
+  color: var(--ao-text);
+}
+
+.ao-workspace.flat-office .flat-detail .flat-alert-pick button[data-act="confirm-release"] {
+  border-color: #e7d3c3;
+  color: var(--ao-accent-ink);
+}
+
+/* 技术信息与页脚。 */
+.ao-workspace.flat-office .flat-detail .flat-tech {
+  margin: 16px 0 0;
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+}
+
+.ao-workspace.flat-office .flat-detail .flat-tech > summary:hover {
+  color: var(--ao-accent-ink);
+}
+
+.ao-workspace.flat-office .flat-detail .flat-detail-foot {
+  margin: 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--ao-border);
+  color: var(--ao-text-faint);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+/* ---------------------------------------------------------------- 窗口页 */
+
+/* 窗口头下的基本事实：标签固定一列，正文行距放松，不再挤成 11px 的一小团。 */
+.ao-workspace.flat-office .flat-window > .flat-facts {
+  grid-template-columns: 132px minmax(0, 1fr);
+  gap: 6px 18px;
+  margin: 14px 0 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.ao-workspace.flat-office .flat-window > .flat-facts dt {
+  color: var(--ao-text-faint);
+}
+
+.ao-workspace.flat-office .flat-window > .flat-facts dd {
+  color: var(--ao-text);
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
+.ao-workspace.flat-office .flat-window > .flat-empty {
+  margin: 14px 0 0;
+  color: var(--ao-text-faint);
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
+/* 「它做过的任务」与「它自己的 CLI 会话」：去掉卡片框，一行一条细线。 */
+.ao-workspace.flat-office .flat-window .flat-wtasks {
+  gap: 0;
+}
+
+.ao-workspace.flat-office .flat-window .flat-wtask {
+  margin: 0;
+  padding: 11px 0;
+  border: 0;
+  border-bottom: 1px solid var(--ao-line-soft);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ao-workspace.flat-office .flat-window .flat-wtask:first-child {
+  border-top: 1px solid var(--ao-line-soft);
+}
+
+.ao-workspace.flat-office .flat-window .flat-wtask > summary {
+  gap: 4px 8px;
+  align-items: baseline;
+}
+
+.ao-workspace.flat-office .flat-window .flat-wtask > summary b {
+  color: var(--ao-text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.ao-workspace.flat-office .flat-window .flat-wtask-meta {
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.ao-workspace.flat-office .flat-window .flat-cli-session > summary {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.ao-workspace.flat-office .flat-window .flat-cli-session > summary b {
+  font-size: 12.5px;
+}
+
+.ao-workspace.flat-office .flat-window .flat-wtask-body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ao-line-soft);
+}
+
+.ao-workspace.flat-office .flat-window .flat-wtask-goal {
+  margin: 3px 0 10px;
+  color: var(--ao-text);
+  font-size: 13px;
+  line-height: 1.75;
+}
+
+.ao-workspace.flat-office .flat-window .flat-wtask-body .flat-live-steps {
+  gap: 4px;
+}
+
+.ao-workspace.flat-office .flat-window .flat-wtask-body .flat-live-steps li {
+  padding: 3px 0 3px 10px;
+  border-left: 1px solid var(--ao-border);
+}
+
+.ao-workspace.flat-office .flat-window .flat-wtask-body .flat-live-steps li span {
+  color: var(--ao-text-soft);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.ao-workspace.flat-office .flat-window .flat-evidence {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ao-line-soft);
+}
+
+.ao-workspace.flat-office .flat-window .flat-evidence > summary {
+  color: var(--ao-text-faint);
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-window .flat-evidence > summary:hover {
+  color: var(--ao-accent-ink);
+}
+
+/* 模型选择：单选项退回纸面上的行，清单去掉圆角框；保存是主按钮。 */
+.ao-workspace.flat-office .flat-window .flat-model > .flat-model-row {
+  padding: 6px 0;
+  border-radius: 0;
+  color: var(--ao-text);
+  font-size: 12.5px;
+}
+
+.ao-workspace.flat-office .flat-window .flat-model > .flat-model-row:hover {
+  background: transparent;
+}
+
+.ao-workspace.flat-office .flat-window .flat-model input[type="radio"] {
+  accent-color: var(--ao-accent-ink);
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-list {
+  margin: 6px 0 10px;
+  padding: 8px 0;
+  border: 0;
+  border-top: 1px solid var(--ao-line-soft);
+  border-bottom: 1px solid var(--ao-line-soft);
+  border-radius: 0;
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-list > summary {
+  color: var(--ao-text-soft);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-owner {
+  margin: 6px 0 0;
+  padding-left: 10px;
+  border-left: 1px solid var(--ao-border);
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-list .flat-model-row {
+  padding: 5px 0;
+  border-radius: 0;
+  color: var(--ao-text-soft);
+  font-size: 12.5px;
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-list .flat-model-row:hover {
+  background: transparent;
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-list .flat-model-row > span:first-child {
+  color: var(--ao-text);
+}
+
+/* 档位标记也从彩色胶囊降成行内注记。 */
+.ao-workspace.flat-office .flat-window .flat-model-list .flat-model-mark {
+  padding: 0 0 0 7px;
+  border-left: 1px solid var(--ao-border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-text-faint);
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 600;
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-list .flat-model-mark.is-free {
+  color: var(--ao-live-ink);
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-list .flat-model-mark.is-metered {
+  color: var(--ao-warn-ink);
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-list .flat-model-mark.is-reserve {
+  color: var(--ao-text-soft);
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-list .flat-model-mark.is-user {
+  color: var(--ao-accent-ink);
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-row button {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-accent-ink);
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-row button:hover {
+  color: var(--ao-accent-hover);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 10px 0 0;
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-actions button {
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid var(--ao-border);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-actions button:hover {
+  border-color: var(--ao-border-strong);
+  background: #faf7f1;
+  color: var(--ao-text);
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-actions button[data-act="save-model-choice"] {
+  border-color: var(--ao-accent-ink);
+  background: var(--ao-accent-ink);
+  color: var(--ao-on-accent);
+}
+
+.ao-workspace.flat-office .flat-window .flat-model-actions button[data-act="save-model-choice"]:hover {
+  border-color: var(--ao-accent-hover);
+  background: var(--ao-accent-hover);
+  color: var(--ao-on-accent);
+}
+
+/* 平台凭据：一行一条，去掉圆角框；在用的那条留一道细竖线。 */
+.ao-workspace.flat-office .flat-window .flat-creds {
+  gap: 0;
+  margin-top: 8px;
+}
+
+.ao-workspace.flat-office .flat-window .flat-cred {
+  align-items: flex-start;
+  padding: 10px 0;
+  border: 0;
+  border-top: 1px solid var(--ao-line-soft);
+  border-radius: 0;
+  background: transparent;
+}
+
+.ao-workspace.flat-office .flat-window .flat-cred:last-child {
+  border-bottom: 1px solid var(--ao-line-soft);
+}
+
+.ao-workspace.flat-office .flat-window .flat-cred-live {
+  padding-left: 11px;
+  border-left: 2px solid var(--ao-live);
+}
+
+.ao-workspace.flat-office .flat-window .flat-cred-dead {
+  background: transparent;
+}
+
+.ao-workspace.flat-office .flat-window .flat-cred-main b {
+  color: var(--ao-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.ao-workspace.flat-office .flat-window .flat-cred-dead .flat-cred-main b {
+  color: var(--ao-text-faint);
+  font-weight: 500;
+}
+
+.ao-workspace.flat-office .flat-window .flat-cred-main span {
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.ao-workspace.flat-office .flat-window .flat-cred button {
+  min-height: 26px;
+  padding: 2px 9px;
+  border: 1px solid var(--ao-border);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-window .flat-cred button:hover {
+  border-color: var(--ao-border-strong);
+  background: #faf7f1;
+  color: var(--ao-text);
+}
+
+/* ---------------------------------------------------------------- 平台助手 */
+
+.ao-workspace.flat-office .flat-assistant .flat-spec .flat-facts {
+  grid-template-columns: 132px minmax(0, 1fr);
+  gap: 6px 18px;
+  margin: 10px 0 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-spec .flat-facts dt {
+  color: var(--ao-text-faint);
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-spec .flat-facts dd {
+  color: var(--ao-text);
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
+/* 「此刻」：问句、回答、错误各是一段带左线的小注，不再套圆角灰底。 */
+.ao-workspace.flat-office .flat-assistant .flat-assistant-live .flat-assistant-live-question,
+.ao-workspace.flat-office .flat-assistant .flat-assistant-live .flat-assistant-live-answer,
+.ao-workspace.flat-office .flat-assistant .flat-assistant-live .flat-assistant-live-error {
+  margin: 8px 0 0;
+  padding: 0 0 0 11px;
+  border: 0;
+  border-left: 2px solid var(--ao-border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-live .flat-assistant-live-question {
+  border-left-color: var(--ao-accent);
+  color: var(--ao-text);
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-live .flat-assistant-live-answer {
+  border-left-color: var(--ao-border-strong);
+  color: var(--ao-text);
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-live .flat-assistant-live-error {
+  border-left-color: var(--ao-bad);
+  color: var(--ao-bad-ink);
+}
+
+/* 本群名册：一人一行细线，「管理员」不再用描边胶囊。 */
+.ao-workspace.flat-office .flat-assistant .flat-roster-list {
+  gap: 0;
+  margin: 8px 0 0;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-roster-list li {
+  gap: 4px 7px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--ao-line-soft);
+  font-size: 12.5px;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-roster-list li:last-child {
+  border-bottom: 0;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-roster-list b {
+  color: var(--ao-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-roster-tag {
+  padding: 0 0 0 7px;
+  border: 0;
+  border-left: 1px solid var(--ao-border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-text-faint);
+  font-size: 11px;
+  font-style: normal;
+  opacity: 1;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-roster-what {
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+  line-height: 1.6;
+  opacity: 1;
+}
+
+/* 它这一轮做了什么：折叠标题就是这一节的衬线标题，步骤之间用细线。 */
+.ao-workspace.flat-office .flat-assistant .flat-assistant-trace > summary {
+  color: var(--ao-text);
+  font-family: var(--ao-display);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-trace > summary:hover {
+  color: var(--ao-accent-ink);
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-steps {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-steps > li {
+  margin: 0;
+  padding: 9px 0;
+  border-top: 1px solid var(--ao-line-soft);
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-steps b {
+  color: var(--ao-text);
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-thought {
+  margin: 2px 0 1px;
+  color: var(--ao-text-soft);
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
+/* 对话：去掉气泡和描边卡片，改成带说话人细竖线的一行行记录。 */
+.ao-workspace.flat-office .flat-assistant .flat-assistant-thread {
+  display: grid;
+  gap: 0;
+  margin: 12px 0 14px;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-turn {
+  margin: 0;
+  padding: 12px 0 12px 12px;
+  border: 0;
+  border-left: 2px solid var(--ao-border);
+  border-bottom: 1px solid var(--ao-line-soft);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-turn:first-child {
+  border-top: 1px solid var(--ao-line-soft);
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-turn.is-mine {
+  border-left-color: var(--ao-accent);
+  background: transparent;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-who {
+  margin: 0 0 4px;
+  gap: 8px;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-who b {
+  color: var(--ao-text);
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-turn.is-mine .flat-assistant-who b {
+  color: var(--ao-accent-ink);
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-who .flat-note {
+  color: var(--ao-text-faint);
+  font-size: 11px;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-text {
+  max-width: 78ch;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-body {
+  margin: 0;
+  color: var(--ao-text);
+  font-size: 13.5px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-expand {
+  margin-top: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-accent-ink);
+  font-size: 11.5px;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-expand:hover {
+  color: var(--ao-accent-hover);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* 预设问句与输入条：和详情页、群聊同一套小方框刻度。 */
+.ao-workspace.flat-office .flat-assistant .flat-assistant-presets {
+  gap: 6px 8px;
+  margin: 0 0 10px;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-presets button {
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid var(--ao-border);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ao-text-soft);
+  font-size: 12px;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-presets button:hover {
+  border-color: var(--ao-border-strong);
+  background: #faf7f1;
+  color: var(--ao-text);
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-form {
+  gap: 8px;
+  margin: 0;
+  padding: 12px 0 4px;
+  border-top: 1px solid var(--ao-border);
+  background: var(--ao-bg);
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-input {
+  height: 36px;
+  min-height: 0;
+  padding: 0 12px;
+  border: 1px solid var(--ao-border);
+  border-radius: 3px;
+  background: var(--ao-surface);
+  color: var(--ao-text);
+  font-size: 13px;
+  box-shadow: none;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-input:focus {
+  border-color: var(--ao-accent);
+  outline: none;
+  box-shadow: none;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-form button {
+  height: 36px;
+  min-height: 0;
+  padding: 0 16px;
+  border: 1px solid var(--ao-accent-ink);
+  border-radius: 3px;
+  background: var(--ao-accent-ink);
+  color: var(--ao-on-accent);
+  font-size: 13px;
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-form button:hover {
+  border-color: var(--ao-accent-hover);
+  background: var(--ao-accent-hover);
+  color: var(--ao-on-accent);
+}
+
+.ao-workspace.flat-office .flat-assistant .flat-assistant-error {
+  margin: 8px 0 0;
+  padding: 4px 0 4px 10px;
+  border: 0;
+  border-left: 2px solid var(--ao-bad);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-bad-ink);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+/* ---------------------------------------------------------------- 群聊 */
+
+.ao-workspace.flat-office .flat-main > .flat-chat {
+  padding: 18px 24px 22px;
+  background: transparent;
+}
+
+/* 标题：衬线一圈，计数淡字，下面一条细线收口。 */
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-chat-head {
+  min-height: 0;
+  gap: 10px;
+  padding: 0 0 12px;
+  border-bottom: 1px solid var(--ao-border);
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-chat-head h3 {
+  margin: 0;
+  color: var(--ao-text);
+  font-family: var(--ao-display);
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-chat-count {
+  color: var(--ao-text-faint);
+  font-size: 12px;
+}
+
+/* 摘要：去掉灰底框，当成一段小注记。 */
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-chat-digest {
+  margin: 0;
+  padding: 10px 0 12px;
+  border: 0;
+  border-bottom: 1px solid var(--ao-line-soft);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-text-faint);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+/* 消息列表：不留底色，只靠留白和发丝线分层。 */
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-chat-list {
+  gap: 0;
+  padding: 6px 0 10px;
+  border-top: 0;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg {
+  max-width: 78ch;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg.is-turn-start {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--ao-line-soft);
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg.is-turn-start:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg.is-cont {
+  margin-top: 5px;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg b {
+  color: var(--ao-text);
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg.is-human b {
+  color: var(--ao-accent-ink);
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg-at {
+  color: var(--ao-text-faint);
+  font-size: 11px;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg p {
+  margin: 3px 0 0;
+  color: var(--ao-text);
+  font-size: 13.5px;
+  line-height: 1.75;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg-more,
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg-dup-more {
+  margin-top: 3px;
+  color: var(--ao-accent-ink);
+  font-size: 11.5px;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg-more:hover,
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg-dup-more:hover {
+  color: var(--ao-accent-hover);
+}
+
+/* 「要改目标」「重复 N 次」：从胶囊徽标降成行内注记，只靠颜色和文字说话。 */
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg-flag {
+  margin-left: 2px;
+  padding: 0 0 0 8px;
+  border-left: 1px solid var(--ao-border-strong);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-accent-ink);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg-dup {
+  margin: 0 2px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ao-text-faint);
+  font-size: 11.5px;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg-dup-list {
+  gap: 5px;
+  margin-top: 5px;
+  padding-left: 10px;
+  border-left: 1px solid var(--ao-border);
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-msg-dup-body {
+  color: var(--ao-text-soft);
+  font-size: 12.5px;
+  line-height: 1.75;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-empty {
+  color: var(--ao-text-faint);
+  font-size: 12.5px;
+}
+
+/* 输入条：小方框输入 + 实心陶土发送，和详情页的表单同一套刻度。 */
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-chat-form {
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ao-border);
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-chat-form input {
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--ao-border);
+  border-radius: 3px;
+  background: var(--ao-surface);
+  color: var(--ao-text);
+  font-size: 13px;
+  box-shadow: none;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-chat-form input:focus {
+  border-color: var(--ao-accent);
+  box-shadow: none;
+  outline: none;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-chat-form button {
+  height: 36px;
+  padding: 0 16px;
+  border: 1px solid var(--ao-accent-ink);
+  border-radius: 3px;
+  background: var(--ao-accent-ink);
+  color: var(--ao-on-accent);
+  font-size: 13px;
+}
+
+.ao-workspace.flat-office .flat-main > .flat-chat .flat-chat-form button:hover {
+  border-color: var(--ao-accent-hover);
+  background: var(--ao-accent-hover);
+}
+
+@media (max-width: 900px) {
+  .ao-workspace.flat-office .flat-head {
+    padding: 18px 18px 14px;
+  }
+  .ao-workspace.flat-office .flat-head h1 { font-size: 25px; }
+  .ao-workspace.flat-office .flat-tasks { padding: 14px 16px 20px; }
+  .ao-workspace.flat-office .flat-rail { padding: 18px 16px 24px; }
+  .ao-workspace.flat-office .flat-detail { padding: 14px 16px 24px; }
+  .ao-workspace.flat-office .flat-detail-head h2 { font-size: 22px; }
+  .ao-workspace.flat-office .flat-main > .flat-chat { padding: 14px 16px 18px; }
+  .ao-workspace.flat-office .flat-switcher-row {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+  .ao-workspace.flat-office .flat-switch { flex: 0 0 auto; }
+}
