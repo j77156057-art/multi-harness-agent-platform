@@ -1279,6 +1279,11 @@ class ClaimService:
         The grace window is the caller's decision: R10 §13 defines it as three
         missed heartbeats, which is a scheduling policy rather than a storage
         concern.
+
+        注意：当前生产没有调用方（scheduler 没有打开接管窗口，HTTP 也没有暴露
+        take_over）。租约过期实际走「awaiting_human → stale → 人确认/改派」；
+        这个入口与 ``take_over`` 留作能力，启用前需在 sweep/接口层接通并同步
+        README / R10。
         """
         if not grace_elapsed:
             raise ValueError("reclaim requires the stale grace window to have elapsed")
@@ -1381,6 +1386,19 @@ class ClaimService:
                 fencing_epoch=new_epoch,
                 now=moment,
             )
+            # 记忆书：接管也是开工 —— 漏记会让新 owner 的账本里没有这条活。
+            try:
+                record_task_claim(
+                    conn,
+                    group_id=str(task["group_id"]),
+                    harness_id=harness_id,
+                    task_id=task_id,
+                    snapshot_id=(
+                        str(task["plan_snapshot_id"]) if task["plan_snapshot_id"] else None
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 - 账本不是接管的前置条件
+                print(f"[ledger] 记录 {task_id} 的接管条目失败：{exc}", file=sys.stderr)
             return ClaimItem(
                 task_id=task_id,
                 outcome=OUTCOME_CLAIMED,

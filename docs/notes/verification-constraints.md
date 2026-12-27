@@ -151,8 +151,9 @@ flat-office.css 必须先于 app-shell.css 加载；懒加载 chunk 的 CSS 注�
 - **交付物自身的验收要真跑**：交付的体检 CLI 要在真机真数据上跑一遍（人读报告、`--json`、
   读不到数据时的退出码），并确认**数据目录零写入**（含 `-wal`/`-shm` 边车文件）。
   单元测试全绿不等于这个产品能用。
-- **一个 worker 一次只服务一个群**（`window-provisioner` 的纪律）：给新项目开成员窗口前，
-  要先把旧群上同名窗口的 worker 停掉，否则起不来（409，理由写得很清楚）。
+- **一个 worker 进程只服务一个群，但同一个窗口可以在多个群各有 worker**（`window-provisioner`）：
+  按 `(窗口, 群)` 幂等 —— 同一个群已在跑就不重复起，另一个群没有就再起一个（2026-12-16
+  起不再 409）。状态文件与任务/账本都按群隔离，停止时也只停当前请求所在群的那个 worker。
 - **起 worker 的 argv 别让 shell 拆**：Windows 上 `Start-Process -ArgumentList @('a','b c')`
   会把带空格的路径拆成两段（进程秒退，报 `unrecognized arguments`）。用 Python 的
   `subprocess.Popen([...])` 传 argv 列表，或走办公室的 `POST /api/formal/harnesses/provision`

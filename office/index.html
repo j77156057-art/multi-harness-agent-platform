@@ -1,5 +1,52 @@
 <!doctype html>
 <html lang="zh-CN">
-  <head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><title>Agent Office · 协作工作空间</title></head>
-  <body><div id="app"></div><script type="module" src="/src/main.js"></script></body>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light" />
+    <title>Agent Office · 协作工作空间</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="ao-topbar">
+        <div class="ao-brand">
+          <span class="ao-mark" aria-hidden="true">AO</span>
+          <div class="ao-brand-text"><strong>Agent Office</strong><span id="aoScope">协作控制台</span></div>
+        </div>
+        <div class="ao-topbar-actions">
+          <span class="ao-conn" id="aoConn" role="status" title="正在连接平台…"><i></i><span>正在连接平台…</span></span>
+          <button class="ao-btn" id="aoStartBtn" type="button" hidden>开工配置</button>
+          <button class="ao-btn" id="aoRefreshBtn" type="button" aria-label="刷新" title="重新读平台的数据，并重新探一遍额度池"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 6.2a8 8 0 0 1 13 3.3M4.9 14.5a8 8 0 0 0 13 3.3"/></svg><span>刷新</span></button>
+          <span id="aoTopActions" class="ao-topbar-actions"><button class="primary admin-agent-launch" id="adminAgentBtn" type="button">巡检与上报</button></span>
+          <a class="ao-btn" id="aoObserveBtn" href="/observe.html" title="运行观测：Token 用量、阶段耗时、窗口与协作">观测</a>
+          <button class="ao-btn" id="aoTerminalBtn" type="button" title="在本机开一个真终端：装 CLI、登录都要用到它">终端</button>
+          <button class="ao-btn" id="aoLobbyBtn" type="button">项目列表</button>
+          <span class="ao-user" title="你就是群主：项目里的事都由你拍板">群主</span>
+        </div>
+      </header>
+      <main class="ao-main">
+        <section class="ao-lobby" id="aoLobby">
+          <div class="ao-boot" role="status" aria-live="polite" aria-label="正在读取项目与窗口">
+            <div class="ao-boot-head">
+              <span class="ao-boot-kicker">AGENT OFFICE</span>
+              <span class="ao-boot-title"></span>
+              <span class="ao-boot-line"></span>
+              <span class="ao-boot-line is-short"></span>
+            </div>
+            <div class="ao-boot-main" aria-hidden="true">
+              <div class="ao-boot-card"><span></span><span></span></div>
+              <div class="ao-boot-card"><span></span><span></span></div>
+            </div>
+            <div class="ao-boot-side" aria-hidden="true">
+              <div class="ao-boot-panel"><span></span><span></span><span></span><span></span></div>
+            </div>
+          </div>
+        </section>
+        <section class="ao-workspace flat-office" id="aoWorkspace" hidden></section>
+        <section class="ao-workspace" id="aoRelay" hidden></section>
+      </main>
+      <div id="aoOpening"></div>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
 </html>

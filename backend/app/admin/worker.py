@@ -41,6 +41,7 @@ from app.admin.experience import ExperienceStore, ExperienceStoreError
 from app.admin.service import AdminHarnessError, AdminService, task_category_for_spec
 from app.config import settings
 from app.db.connection import Database
+from app.messages.pagination import fetch_all_messages
 from app.net import http_client
 from app.relay.supervisor import ensure_relay_worker, relay_enabled
 from app.tasks.service import (
@@ -622,8 +623,7 @@ class AdminWorker:
             # deliberately NOT replayed by default: starting a worker must not
             # silently dispatch an old requirement. An operator who really
             # wants the newest historical goal can pass --replay-latest.
-            latest = self.client.get(f"/groups/{self.group_id}/messages", since_seq=0, limit=500)
-            all_messages = latest.get("messages") or []
+            all_messages = fetch_all_messages(self.client, self.group_id)
             if all_messages:
                 self.state.last_message_seq = int(all_messages[-1].get("created_seq") or 0)
             self.state.initialized = True

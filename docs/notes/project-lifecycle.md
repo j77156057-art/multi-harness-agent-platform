@@ -59,20 +59,38 @@
 | 瞎编的群 | `403 group_not_available` |
 
 **起 worker 这一条也跟上了**（`POST /harnesses/provision`）：worker 落在**请求所在的群**，
-不是启动时那个。判定分三种，都按真进程的命令行来：
+不是启动时那个。多项目后改为**按 `(窗口, 群)` 幂等** —— 同一个窗口可以在多个项目各有一个
+独立 worker（每个群一个进程），都按真进程的命令行精确解析（`--harness-id` 精确匹配，
+不会把 `codex-10` 算到 `codex-1` 头上）：
 
 | 情况 | 结果 |
 |---|---|
 | 没有 worker 在跑 | 起一个，`--group` 用这次请求的群 |
-| 有 worker，**同一个群** | 什么都不做（不重复起第二个） |
-| 有 worker，**另一个群** | `409`，并写明"它已经在为 X 干活；一个进程一次只服务一个群，要换先把它停掉" |
+| 这个群已有 worker | 什么都不做（不重复起第二个） |
+| 只有**别的群**的 worker | 照常为这个群**再起一个**，并在 note 里列出它还在为哪些群干活 |
 
-为什么要读回 `--group`：一个 worker 一次只服务一个群。不读的话，人切到另一个项目再点
-「让这个窗口能干活」，就会给同一个窗口起第二个进程 —— 两个进程用同一个凭据各领各群的活，
-出问题时没人说得清是谁领的。
+为什么现在允许多个群各起一个：worker 的状态本来就是按群隔离的（任务按 `--group` 领取、
+记忆书按 `(群, 窗口)` 分本、工作树按 attempt 开），共用同一份凭据不会抢活。以前用
+「别的群在跑就 409」挡住多项目，导致同一个窗口只能选一个项目干活。
 
-真跑（`qoder-member-1`）：默认群起 → 命令行 `--group flow-1101-g1`；带另一个群再点 →
-`409` 且没有第二个进程；停掉后用那个群再点 → 命令行换成 `--group proj-…-g1`；最后停掉收尾。
+**停 worker**（`POST /harnesses/stop`）只停**请求所在群**的、办公室自己起的那个；
+别的群的 worker 不动。`start-formal.ps1` 启动的 worker 不归办公室停。
+
+**管理员与助手 worker** 也按群各自就位：
+
+- `admin-worker-provisioner.mjs`：提交项目目标前先确保该群有已锚定的管理员 worker；
+  状态文件 `data/admin-worker-<管理员>-<群>.json` 本来就按群分开。
+- `assistant-worker-provisioner.mjs`：给平台助手发定向问题前，先确保该群有已锚定的
+  `office-assistant` worker；助手状态文件也改为按群 `data/assistant/worker-state-<群>.json`
+  （以前全群共用一个游标文件，多群会互相覆盖、来回重放）。助手就位失败时不拦消息。
+
+真跑检查：`office/server/window-provisioner.test.mjs` 覆盖同群幂等、跨群再起一个、
+只停指定群的 worker；`assistant-worker-provisioner.test.mjs` 覆盖助手按群幂等。
+
+`start-formal.ps1` 的重复启动守卫也按**项目**判断：启动前只读查 `data/state.db` 把
+运行中 worker 的 `--group` 映射到 `project_id`，同一项目（哪怕不是同一个群）已有成员/
+管理员/助手 worker 才拦住；别的项目的 worker 只提示不拦截。`runtime` / `scheduler`
+是全局单例，仍按进程判断。
 
 ## 3. 回收站到期之后：删到哪一层（已定，已实现）
 

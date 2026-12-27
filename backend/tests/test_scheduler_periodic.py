@@ -106,9 +106,10 @@ def test_a_failing_job_waits_for_the_next_period_instead_of_retrying_every_round
 
 
 def test_each_builtin_job_follows_its_own_setting(tmp_path, monkeypatch):
-    """两个内置任务各有开关：关一个不该把另一个也关掉，反之亦然。"""
+    """内置任务各有开关：关一个不该把另一个也关掉，反之亦然。"""
     monkeypatch.setattr(settings, "probe_heartbeat_seconds", 0)
     monkeypatch.setattr(settings, "archive_report_seconds", 0)
+    monkeypatch.setattr(settings, "data_prune_seconds", 0)
     assert builtin_jobs() == (), "0 = 关掉"
 
     monkeypatch.setattr(settings, "probe_heartbeat_seconds", 21600)
@@ -118,9 +119,16 @@ def test_each_builtin_job_follows_its_own_setting(tmp_path, monkeypatch):
 
     monkeypatch.setattr(settings, "probe_heartbeat_seconds", 0)
     monkeypatch.setattr(settings, "archive_report_seconds", 86400)
+    monkeypatch.setattr(settings, "data_prune_seconds", 0)
     (report_job,) = builtin_jobs()
     assert report_job.name == "archive_inventory"
     assert report_job.every_seconds == 86400
+
+    monkeypatch.setattr(settings, "archive_report_seconds", 0)
+    monkeypatch.setattr(settings, "data_prune_seconds", 86400)
+    (prune_job,) = builtin_jobs()
+    assert prune_job.name == "data_lifecycle_prune"
+    assert prune_job.every_seconds == 86400
 
 
 def test_periodic_only_mode_skips_sweeps(tmp_path, monkeypatch):

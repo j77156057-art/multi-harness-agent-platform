@@ -26,10 +26,16 @@ try {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const projectName = `E2E-PROJECT-${Date.now()}`;
-  const cards = page.locator('[data-history] .project-card');
+  // 大厅首屏在等数据时先画等高骨架（.project-card-skeleton），它不是真实项目卡，
+  // 也不算「空态」；等骨架撤掉再数卡、看空态文案。
+  const cards = page.locator('[data-history] .project-card:not(.project-card-skeleton)');
 
   await page.goto(`${base}/`);
   await page.waitForSelector('#aoLobby:not([hidden])');
+  // index.html 现在直接带静态大厅骨架：先等真正的项目工作区挂载出 [data-history]，
+  // 再看加载骨架是否结束（否则会把尚未挂载的静态壳当成空大厅）。
+  await page.waitForSelector('[data-history]', { timeout: 15000 });
+  await page.waitForFunction(() => !document.querySelector('.project-card-skeleton'), null, { timeout: 15000 });
   assert.equal(await page.locator('#aoWorkspace').getAttribute('hidden'), '');
 
   const before = await cards.count();
@@ -99,7 +105,8 @@ try {
   // 大厅里有两类卡：本机记账的项目（同步画出来）与仓库里的转接项目（等
   // `/relay/overview` 回来才画）。刚 reload 完立刻数，会把"还没回来"当成"丢了"。
   await page.waitForFunction(
-    (expected) => document.querySelectorAll('[data-history] .project-card').length === expected,
+    (expected) =>
+      document.querySelectorAll('[data-history] .project-card:not(.project-card-skeleton)').length === expected,
     before + 1,
     { timeout: 15000 },
   );

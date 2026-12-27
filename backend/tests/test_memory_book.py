@@ -439,3 +439,62 @@ def test_claim_item_title_comes_from_the_plan_snapshot(tmp_path):
 
     item = db.read("SELECT title FROM memory_book_items")[0]
     assert item["title"] == "写对照说明"
+
+
+def test_sync_does_not_rewrite_a_previous_owners_ledger(tmp_path):
+    """A 交出、B 接手后，B 的 doing / merged 不能改 A 账本里的那条（仍是 todo）。"""
+    db = make_database(tmp_path)
+    seed_project(db)
+    seed_task(db, status="ready")
+    now = "2026-12-16T00:00:00+00:00"
+    with db.transaction() as conn:
+        # A 的第一次尝试：开工记 doing，然后放开回到 todo。
+        conn.execute(
+            "INSERT INTO task_attempts(attempt_id, task_id, attempt_no, owner, fencing_epoch,"
+            " status, created_at) VALUES ('T-1.a1', 'T-1', 1, 'A', 1, 'in_progress', ?)",
+            (now,),
+        )
+        conn.execute(
+            "UPDATE tasks SET owner = 'A', current_attempt_id = 'T-1.a1', attempt_no = 1"
+            " WHERE task_id = 'T-1'"
+        )
+        record_task_claim(conn, group_id="G-1", harness_id="A", task_id="T-1", title="写对照说明")
+        conn.execute(
+            "UPDATE tasks SET owner = NULL, current_attempt_id = NULL WHERE task_id = 'T-1'"
+        )
+        sync_task_items(conn, task_id="T-1", task_status="ready", reason="release")
+
+        # B 接手（新 attempt），开始做，最后合入。
+        conn.execute(
+            "INSERT INTO task_attempts(attempt_id, task_id, attempt_no, owner, fencing_epoch,"
+            " status, created_at) VALUES ('T-1.a2', 'T-1', 2, 'B', 2, 'in_progress', ?)",
+            (now,),
+        )
+        conn.execute(
+            "UPDATE tasks SET owner = 'B', current_attempt_id = 'T-1.a2', attempt_no = 2,"
+            " status = 'in_progress' WHERE task_id = 'T-1'"
+        )
+        record_task_claim(conn, group_id="G-1", harness_id="B", task_id="T-1", title="写对照说明")
+        sync_task_items(conn, task_id="T-1", task_status="in_progress", reason="start")
+
+    def status_of(harness: str) -> str:
+        rows = db.read(
+            "SELECT i.status FROM memory_book_items i"
+            " JOIN memory_books b ON b.book_id = i.book_id"
+            " WHERE b.harness_id = ? AND i.task_id = 'T-1'",
+            (harness,),
+        )
+        return str(rows[0]["status"])
+
+    assert status_of("A") == "todo"
+    assert status_of("B") == "doing"
+
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'merged', current_attempt_id = 'T-1.a2'"
+            " WHERE task_id = 'T-1'"
+        )
+        sync_task_items(conn, task_id="T-1", task_status="merged", reason="merge_success")
+
+    assert status_of("B") == "done"
+    assert status_of("A") == "todo", "B 的完成不能把 A 已交出的条目也写成完成"

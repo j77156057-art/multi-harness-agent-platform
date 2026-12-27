@@ -2776,6 +2776,35 @@ def list_projects(
     return {"projects": service.list_projects(include_trashed=include_trashed)}
 
 
+@management.post("/groups/{group_id}/members")
+def add_group_member(
+    group_id: str,
+    body: schemas.GroupMemberAdd,
+    service: SchedulerDep,
+    _principal: _guard("group:create"),
+) -> dict[str, Any]:
+    return {
+        "member": service.add_group_member(
+            group_id=group_id, harness_id=body.harness_id, role=body.role
+        )
+    }
+
+
+@management.delete("/groups/{group_id}/members/{harness_id}")
+def remove_group_member(
+    group_id: str,
+    harness_id: str,
+    service: SchedulerDep,
+    _principal: _guard("group:create"),
+) -> dict[str, Any]:
+    return service.remove_group_member(group_id=group_id, harness_id=harness_id)
+
+
+@read.get("/groups/{group_id}/members")
+def list_group_members(group_id: str, service: SchedulerDep) -> dict[str, Any]:
+    return {"group_id": group_id, "members": service.list_group_members(group_id=group_id)}
+
+
 @read.get("/groups")
 def list_groups(
     service: SchedulerDep,

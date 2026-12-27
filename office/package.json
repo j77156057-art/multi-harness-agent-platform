@@ -8,6 +8,7 @@
     "dev:plain": "vite --host 127.0.0.1",
     "preview": "vite preview --host 127.0.0.1",
     "build": "vite build",
+    "test": "node --test \"server/*.test.mjs\" \"src/*.test.mjs\"",
     "proxy": "node server/remote-proxy.mjs",
     "verify": "node scripts/verify.mjs"
   },

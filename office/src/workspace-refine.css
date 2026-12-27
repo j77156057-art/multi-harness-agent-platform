@@ -2100,3 +2100,170 @@
   }
   .ao-workspace.flat-office .flat-switch { flex: 0 0 auto; }
 }
+/* ---------------------------------------------------------------- 首屏骨架
+ * index.html 现在直接带静态外壳，首屏不再等 /status 才有内容可画。
+ * 骨架只占位，不参与交互；真实数据到达后由 mountProjectWorkspace 整块替换。
+ */
+.ao-boot {
+  width: min(1320px, calc(100% - 48px));
+  margin: 0 auto;
+  padding: 32px 0 28px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 288px;
+  gap: 24px 32px;
+  align-items: start;
+}
+.ao-boot-head { grid-column: 1; display: grid; gap: 12px; justify-items: start; padding-bottom: 20px; border-bottom: 1px solid var(--ao-border); }
+.ao-boot-kicker { font-family: var(--ao-mono); font-size: 10px; letter-spacing: .16em; color: var(--ao-text-faint); }
+.ao-boot-main { grid-column: 1; display: grid; gap: 14px; }
+.ao-boot-side { grid-column: 2; grid-row: 1 / span 2; }
+.ao-boot-title, .ao-boot-line, .ao-boot-card span, .ao-boot-panel span {
+  display: block;
+  background: linear-gradient(90deg, var(--ao-bg) 0%, #f2efe6 45%, var(--ao-bg) 100%);
+  background-size: 220% 100%;
+  animation: ao-boot-shimmer 1.5s ease-in-out infinite;
+}
+.ao-boot-title { width: min(360px, 68%); height: 42px; }
+.ao-boot-line { width: min(460px, 82%); height: 11px; }
+.ao-boot-line.is-short { width: min(300px, 54%); }
+.ao-boot-card { display: grid; gap: 12px; min-height: 86px; padding: 20px 18px; border: 1px solid var(--ao-border); background: var(--ao-surface); }
+.ao-boot-card span:first-child { width: 46%; height: 16px; }
+.ao-boot-card span:last-child { width: 28%; height: 10px; }
+.ao-boot-panel { display: grid; gap: 16px; min-height: 320px; padding: 30px 26px; background: var(--ao-sidebar); }
+.ao-boot-panel span:first-child { width: 36%; height: 10px; background: #4f5a52; }
+.ao-boot-panel span { height: 12px; background: #3d4741; }
+.ao-boot-panel span:nth-child(2) { width: 72%; height: 24px; }
+.ao-boot-panel span:nth-child(3) { width: 92%; }
+.ao-boot-panel span:nth-child(4) { width: 64%; }
+@keyframes ao-boot-shimmer { 0%, 100% { background-position: 100% 0; } 50% { background-position: 0 0; } }
+@media (max-width: 900px) {
+  .ao-boot { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+  .ao-boot-side { display: none; }
+  .ao-boot-main { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 760px) {
+  .ao-boot { width: calc(100% - 32px); padding: 26px 0 22px; }
+  .ao-boot-main { grid-template-columns: 1fr; }
+  .ao-boot-title { height: 34px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ao-boot-title, .ao-boot-line, .ao-boot-card span, .ao-boot-panel span { animation: none; }
+}
+
+
+/* ---------------------------------------------------------------- 成员与顶栏收口 */
+/* 顶栏占位按钮在 admin-agent 懒加载前后都保留同样的左间距，避免加载后挤动按钮组。 */
+.ao-topbar #adminAgentBtn { margin-left: 8px; }
+@media (max-width: 560px) {
+  .ao-topbar .ao-conn { max-width: 172px; }
+}
+
+/* 「未加入本项目的窗口」弹窗：紧凑高度、纸面列表、单一主操作。 */
+#flatJoinWindows { width: min(620px, calc(100vw - 24px)); max-width: 620px; }
+#flatJoinWindows .flat-dialog-head { padding: 18px 20px 14px; border-bottom-color: var(--ao-border); }
+#flatJoinWindows .flat-dialog-head h2 { font-family: var(--ao-display); font-size: 23px; font-weight: 700; line-height: 1.25; }
+#flatJoinWindows .flat-dialog-head .flat-note { color: var(--ao-text-soft); font-size: 12px; line-height: 1.6; }
+#flatJoinWindows .flat-dialog-close { min-width: 36px; min-height: 36px; }
+#flatJoinWindows .flat-dialog-list { padding: 16px 20px 20px; gap: 12px; }
+#flatJoinWindows .flat-join-list { gap: 8px; }
+#flatJoinWindows .flat-join-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 14px;
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--ao-border);
+  border-radius: var(--ao-radius);
+  background: var(--ao-surface);
+}
+#flatJoinWindows .flat-join-main { display: grid; gap: 3px; min-width: 0; }
+#flatJoinWindows .flat-join-main b { font-size: 13px; font-weight: 600; color: var(--ao-text); overflow-wrap: anywhere; }
+#flatJoinWindows .flat-join-main span { color: var(--ao-text-faint); font-size: 12px; line-height: 1.5; }
+#flatJoinWindows .flat-join-item.is-disabled { background: #faf9f6; }
+#flatJoinWindows button[data-act="join-window"] {
+  min-height: 36px;
+  padding: 7px 14px;
+  border: 1px solid var(--ao-accent-ink);
+  border-radius: var(--ao-radius);
+  background: var(--ao-accent-ink);
+  color: var(--ao-on-accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+#flatJoinWindows button[data-act="join-window"]:hover { background: var(--ao-accent-hover); border-color: var(--ao-accent-hover); }
+#flatJoinWindows button[data-act="join-window"]:disabled { opacity: .65; cursor: wait; }
+#flatJoinWindows .flat-join-error { margin: 0; color: var(--ao-bad-ink); }
+#flatJoinWindows .flat-join-error:empty { display: none; }
+
+/* 窗口页动作不再全同权：加入是唯一实心主操作；移出/停 worker 是收拾类动作。 */
+.ao-workspace.flat-office .flat-detail-actions button[data-act="add-member"] {
+  border-color: var(--ao-accent-ink);
+  background: var(--ao-accent-ink);
+  color: var(--ao-on-accent);
+  font-weight: 600;
+}
+.ao-workspace.flat-office .flat-detail-actions button[data-act="add-member"]:hover {
+  border-color: var(--ao-accent-hover);
+  background: var(--ao-accent-hover);
+  color: var(--ao-on-accent);
+}
+.ao-workspace.flat-office .flat-detail-actions button[data-act="remove-member"],
+.ao-workspace.flat-office .flat-detail-actions button[data-act="stop-window"] {
+  border-color: transparent;
+  color: var(--ao-bad-ink);
+}
+.ao-workspace.flat-office .flat-detail-actions button[data-act="remove-member"]:hover,
+.ao-workspace.flat-office .flat-detail-actions button[data-act="stop-window"]:hover {
+  border-color: #e2cdcd;
+  background: #fdf5f5;
+  color: var(--ao-bad-ink);
+}
+
+/* 移动端弹窗与操作按钮：44px 触控高度。 */
+@media (max-width: 560px) {
+  #flatJoinWindows .flat-join-item { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  #flatJoinWindows button[data-act="join-window"] { width: 100%; min-height: 44px; }
+  #flatJoinWindows .flat-dialog-close { min-width: 44px; min-height: 44px; }
+  .ao-workspace.flat-office .flat-detail-actions button { min-height: 44px; padding: 8px 12px; }
+}
+
+/* 加载骨架补上移动端几何：真实办公室在 <=860 变为纵向布局，骨架不再假装三列。 */
+@media (max-width: 860px) {
+  .flat-loading { grid-template-rows: 150px auto; height: auto; min-height: 100%; }
+  .flat-loading-body { display: flex; flex-direction: column; min-height: 0; }
+  .flat-loading-nav { display: block; width: auto; height: 58px; }
+  .flat-loading-main { min-height: 240px; }
+  .flat-loading-rail { display: none; }
+}
+
+/* 大厅加载骨架：与异步内容同高，避免「先空态、再出现」的整段跳动。 */
+.ao-topbar .ao-conn { min-width: 112px; }
+.project-card-skeleton { pointer-events: none; }
+.project-card-skeleton .project-card-icon { display: flex; align-items: center; justify-content: center; }
+.project-card-skeleton .flat-skeleton { display: block; margin-top: 0; border-radius: 4px; height: 14px; }
+.project-card-skeleton .project-card-icon .flat-skeleton { width: 22px; height: 22px; }
+.project-card-skeleton .project-card-main .flat-skeleton:first-child { width: 46%; height: 15px; }
+.project-card-skeleton .project-card-main .flat-skeleton:last-child { width: 28%; height: 10px; margin-top: 8px; }
+.project-card-skeleton .project-card-side .flat-skeleton { width: 64px; height: 30px; }
+.project-platform-item.is-skeleton { pointer-events: none; min-height: 66px; }
+.project-platform-item.is-skeleton .project-platform-main { gap: 6px; }
+.project-platform-item.is-skeleton .flat-skeleton { display: block; border-radius: 4px; height: 14px; }
+.project-platform-item.is-skeleton .flat-skeleton:first-child { width: 44%; }
+.project-platform-item.is-skeleton .flat-skeleton:last-child { width: 22%; height: 10px; }
+.project-tools [data-tools-list] { min-height: 37px; }
+.project-section-head [data-platform-count] { display: inline-block; min-width: 56px; text-align: right; }
+@media (max-width: 760px) {
+  .project-platform-item.is-skeleton { min-height: 76px; }
+}
+
+/* 顶栏「观测」是独立页面入口（真实链接，新标签/返回都可用）。 */
+.ao-topbar a.ao-btn { text-decoration: none; cursor: pointer; font-family: inherit; }
+
+/* 顶栏多了一个「观测」入口：窄屏按钮排不下时允许换行，不能把「开工配置」挤到文字被裁。 */
+@media (max-width: 560px) {
+  .ao-topbar > .ao-topbar-actions { flex-wrap: wrap; row-gap: 6px; }
+}

@@ -115,13 +115,17 @@ function saveStore(db) {
   } catch { /* 存储不可用时只保留内存记录 */ }
 }
 
-export function mountAdminAgent({ launchArea, phoneArea, members = [], bootstrap = true, adminHarness = null, project = null }) {
-  const button = document.createElement('button');
-  button.id = 'adminAgentBtn'; button.type = 'button'; button.className = 'primary admin-agent-launch';
-  // 这一块是**巡检与上报**（列事实、报异常）；工作区域里那一行「平台助手」是
-  // 另一个东西（能读日志、调记录、回答问题）。两个入口同名会让人以为是一回事。
-  button.textContent = '巡检与上报';
-  launchArea.append(button);
+export function mountAdminAgent({ launchArea, phoneArea, members = [], bootstrap = true, adminHarness = null, project = null, buttonElement = null }) {
+  // 首屏的顶栏按钮现在写在 index.html 里（占位，避免加载后挤动顶栏），挂载时
+  // 直接接管它；没有传入时才创建自己的按钮（兼容旧调用方/测试）。
+  const button = buttonElement || document.createElement('button');
+  if (!buttonElement) {
+    button.id = 'adminAgentBtn'; button.type = 'button'; button.className = 'primary admin-agent-launch';
+    // 这一块是**巡检与上报**（列事实、报异常）；工作区域里那一行「平台助手」是
+    // 另一个东西（能读日志、调记录、回答问题）。两个入口同名会让人以为是一回事。
+    button.textContent = '巡检与上报';
+    launchArea.append(button);
+  }
   const phoneButton = phoneArea ? button.cloneNode(true) : null;
   if (phoneButton) { phoneButton.id = 'adminAgentPhoneBtn'; phoneButton.className = 'phone-agent-launch admin-agent-launch'; phoneArea.append(phoneButton); }
   // 上报的收件人：本项目的管理员窗口（用户在开工向导里选的那个外部窗口）。
@@ -1069,10 +1073,11 @@ export function mountAdminAgent({ launchArea, phoneArea, members = [], bootstrap
   }
 
   async function refresh() {
+    if (document.hidden) return;
     try {
       const [status, list, avail, poolData, planData, statsData] = await Promise.all([
         api('/status'),
-        api('/tasks'),
+        api('/tasks?basic=1'),
         api('/availability').catch(error => ({ availability: [], error: String(error && error.message || error) })),
         api('/pool').catch(error => ({ error: String(error && error.message || error) })),
         api('/plan').catch(error => ({ error: String(error && error.message || error) })),

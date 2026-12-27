@@ -299,6 +299,35 @@ def record_task_claim(
     return True
 
 
+def _task_owner(conn: sqlite3.Connection, *, task_id: str) -> str | None:
+    """此刻这条活属于哪个窗口：当前 attempt 的 owner 优先，其次 tasks.owner。
+
+    状态迁移的收口（``apply_transition``）在 UPDATE **之后**才回写账本，此时
+    release / cancel 可能已经把 ``current_attempt_id`` 和 ``owner`` 清掉；所以
+    还要能回退到「最近一次 attempt」的 owner，才能把收尾写回给真正做过的人。
+    """
+    row = conn.execute(
+        "SELECT owner, current_attempt_id FROM tasks WHERE task_id = ?", (task_id,)
+    ).fetchone()
+    if row is not None:
+        attempt_id = row["current_attempt_id"]
+        if attempt_id:
+            attempt = conn.execute(
+                "SELECT owner FROM task_attempts WHERE attempt_id = ?", (attempt_id,)
+            ).fetchone()
+            if attempt is not None and attempt["owner"]:
+                return str(attempt["owner"])
+        if row["owner"]:
+            return str(row["owner"])
+    attempt = conn.execute(
+        "SELECT owner FROM task_attempts WHERE task_id = ?" " ORDER BY attempt_no DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if attempt is not None and attempt["owner"]:
+        return str(attempt["owner"])
+    return None
+
+
 def sync_task_items(
     conn: sqlite3.Connection, *, task_id: str, task_status: str, reason: str | None
 ) -> int:
@@ -308,17 +337,31 @@ def sync_task_items(
     是平台写的事实。平台自己那一条粗账永远对得上；模型拆的细条目（P3）不碰 ——
     一条活拆成五步时，"任务 merged"不等于每一步都做过。
 
+    只改**当前 owner 账本里**的那条：A 释放、B 接手后，B 的 doing/merged 不能
+    把 A 的清单也写成 doing/done —— 每个窗口的账本是它自己的记忆，历史 owner
+    的条目停在它交出这条活时的状态（todo）。没有 owner 线索（历史数据/夹具）
+    时才退回按 task_id 全部匹配。
+
     只在状态真的变化时写事件：`apply_transition` 每条迁移都会调它，自环和
     原地不动不该在事件史里刷屏。
     """
     target = TASK_STATUS_TO_ITEM.get(task_status)
     if target is None:
         return 0
-    rows = conn.execute(
-        "SELECT item_id, book_id, status, reason FROM memory_book_items"
-        " WHERE task_id = ? AND source = 'platform'",
-        (task_id,),
-    ).fetchall()
+    owner = _task_owner(conn, task_id=task_id)
+    if owner is None:
+        rows = conn.execute(
+            "SELECT item_id, book_id, status, reason FROM memory_book_items"
+            " WHERE task_id = ? AND source = 'platform'",
+            (task_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT i.item_id, i.book_id, i.status, i.reason"
+            " FROM memory_book_items i JOIN memory_books b ON b.book_id = i.book_id"
+            " WHERE i.task_id = ? AND i.source = 'platform' AND b.harness_id = ?",
+            (task_id, owner),
+        ).fetchall()
     if not rows:
         return 0
     new_reason = _drop_reason(task_status, reason) if target == STATUS_DROPPED else None

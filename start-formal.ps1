@@ -102,15 +102,84 @@ function Get-FormalWorkerPids([string]$marker) {
     return $found
 }
 
-$existing = Get-FormalWorkerPids 'app.adapter.formal_worker'
-$existingAdmin = Get-FormalWorkerPids 'app.admin.worker'
-$existingRuntime = Get-FormalWorkerPids 'app.runtime'
-$existingAssistant = Get-FormalWorkerPids 'app.assistant.worker'
-$existingScheduler = Get-FormalWorkerPids 'app.scheduler'
-if ($existing.Count -gt 0 -or $existingAdmin.Count -gt 0 -or $existingRuntime.Count -gt 0 -or $existingAssistant.Count -gt 0 -or $existingScheduler.Count -gt 0) {
-    $ids = @($existing) + @($existingAdmin) + @($existingRuntime) + @($existingAssistant) + @($existingScheduler) | Where-Object { $_ } | Sort-Object -Unique
-    throw ("Formal workers are already running (pid: $($ids -join ', '))." +
+# Conflict detection is per PROJECT: one window may run one worker in each
+# project's group (the office starts them per (window, group)), but a second
+# set of member/admin/assistant workers inside the SAME project (even in a
+# different group) would compete for the same work and must be refused.
+# runtime / scheduler are global singletons: any running instance conflicts.
+function Get-WorkerProcesses([string]$marker) {
+    $found = @()
+    foreach ($proc in Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue) {
+        $cmd = [string]$proc.CommandLine
+        if (-not $cmd -or $cmd -notlike "*$marker*") { continue }
+        $workerGroup = ''
+        if ($cmd -match '--group\s+"?([^\s"]+)') { $workerGroup = $Matches[1] }
+        $found += [pscustomobject]@{ Pid = [int]$proc.ProcessId; Group = $workerGroup }
+    }
+    return $found
+}
+
+# Group -> project map. start-formal must decide about conflicts BEFORE the
+# backend starts, so it reads data/state.db directly (read only; the schema is
+# maintained by platform migrations: groups(group_id, project_id)).
+function Get-GroupToProject([string[]]$groups) {
+    $map = @{}
+    $unique = @($groups | Where-Object { $_ } | Sort-Object -Unique)
+    if ($unique.Count -eq 0) { return $map }
+    $db = Join-Path $PSScriptRoot 'data\state.db'
+    if (-not (Test-Path $db)) { return $map }
+    # PowerShell 5.1 strips double quotes from native-exe arguments: pass the
+    # group ids comma-separated and use only single quotes inside the Python code.
+    $payload = @($unique) -join ','
+    $code = 'import json,sqlite3,sys; gs=[g for g in sys.argv[1].split('','') if g]; conn=sqlite3.connect(sys.argv[2]); q=''SELECT group_id, project_id FROM groups WHERE group_id IN (%s)'' % '',''.join(''?''*len(gs)); print(json.dumps(dict(conn.execute(q, gs).fetchall())))'
+    try {
+        $out = & $python -c $code $payload $db 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out) {
+            $parsed = $out | ConvertFrom-Json
+            foreach ($prop in $parsed.PSObject.Properties) { $map[$prop.Name] = [string]$prop.Value }
+        }
+    } catch {
+        # If the map cannot be read, fall back to exact-group matching; that
+        # still refuses duplicate workers in the requested group.
+    }
+    return $map
+}
+
+$memberProcs = @(Get-WorkerProcesses 'app.adapter.formal_worker')
+$adminProcs = @(Get-WorkerProcesses 'app.admin.worker')
+$assistantProcs = @(Get-WorkerProcesses 'app.assistant.worker')
+$scopedProcs = @($memberProcs + $adminProcs + $assistantProcs)
+$workerGroups = @($scopedProcs | ForEach-Object { $_.Group } | Where-Object { $_ })
+$projectMap = Get-GroupToProject (@($workerGroups) + @($Group))
+$targetProject = ''
+if ($projectMap.ContainsKey($Group)) { $targetProject = $projectMap[$Group] }
+
+$conflicts = @()
+$otherPids = @()
+foreach ($proc in $scopedProcs) {
+    $sameGroup = ($proc.Group -eq $Group)
+    $sameProject = $false
+    if ($targetProject -and $proc.Group -and $projectMap.ContainsKey($proc.Group)) {
+        $sameProject = ($projectMap[$proc.Group] -eq $targetProject)
+    }
+    # A legacy process without --group cannot prove it belongs to another project;
+    # treat it conservatively as a conflict.
+    if ($sameGroup -or $sameProject -or -not $proc.Group) {
+        $conflicts += $proc.Pid
+    } else {
+        $otherPids += $proc.Pid
+    }
+}
+$existingRuntime = @(Get-FormalWorkerPids 'app.runtime')
+$existingScheduler = @(Get-FormalWorkerPids 'app.scheduler')
+$ids = @(@($conflicts) + @($existingRuntime) + @($existingScheduler) | Where-Object { $_ } | Sort-Object -Unique)
+if ($ids.Count -gt 0) {
+    $scope = if ($targetProject) { "project '$targetProject' (group '$Group')" } else { "group '$Group'" }
+    throw ("Formal workers are already running for $scope or global services (pid: $($ids -join ', '))." +
         " Stop them first, otherwise two instances compete for the same tasks.")
+}
+if ($otherPids.Count -gt 0) {
+    Write-Host "[worker] other projects already have workers (pid: $(($otherPids | Sort-Object -Unique) -join ', ')); left untouched."
 }
 
 function Start-Python([string]$title, [string[]]$arguments) {
@@ -185,10 +254,40 @@ Start-Python 'scheduler' @('-m', 'app.scheduler', '--loop')
 # Without this worker the office's "ask anytime" panel is a dead button: the
 # platform shows the window as registered and online, and nobody answers.
 $assistantToken = Join-Path $PSScriptRoot 'data\office-assistant.key'
+$assistantUsable = $false
 if (Test-Path $assistantToken) {
+    $value = (Get-Content -Raw -Path $assistantToken -ErrorAction SilentlyContinue)
+    if ($value -and $value.Trim() -match '^apt_[a-f0-9]{64}$') { $assistantUsable = $true }
+}
+if (-not $assistantUsable) {
+    # Optional: an existing formal deployment may have the assistant harness
+    # registered without a key file yet. Try to mint it; never make the whole
+    # formal stack fail when the assistant is not part of that deployment.
+    Write-Host '[assistant] no usable credential yet; trying to issue one for office-assistant...'
+    $issueCode = 1
+    $parsed = $null
+    Push-Location $backend
+    try {
+        $issued = & $python -m app.auth issue --type harness --id office-assistant --label 'start-formal' 2>&1
+        $issueCode = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+    if ($issueCode -eq 0) {
+        try { $parsed = ($issued | Select-Object -Last 1) | ConvertFrom-Json } catch { $parsed = $null }
+        if ($parsed -and $parsed.issued -and $parsed.issued.token) {
+            Set-Content -Path $assistantToken -Value $parsed.issued.token -NoNewline -Encoding ascii
+            $assistantUsable = $true
+            Write-Host '[assistant] credential issued -> data\office-assistant.key'
+        }
+    }
+    if (-not $assistantUsable) {
+        Write-Host '[assistant] skipped: office-assistant is not registered (or its credential was refused).'
+        Write-Host '[assistant] A blank environment should use start-fresh.ps1, which registers it.'
+    }
+}
+if ($assistantUsable) {
     Start-Python 'assistant' @('-m', 'app.assistant.worker', '--url', $Url, '--group', $Group, '--assistant-id', 'office-assistant', '--token-file', $assistantToken)
-} else {
-    Write-Host '[assistant] skipped: data\office-assistant.key is missing'
 }
 
 Write-Host "Formal platform is ready at $Url"

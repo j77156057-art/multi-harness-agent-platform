@@ -36,6 +36,7 @@ from app.assistant.memory import memory_context, thread_turns
 from app.assistant.model import FREE_MODELS, PoolModelChannel
 from app.assistant.tools import build_registry
 from app.config import settings
+from app.messages.pagination import fetch_all_messages
 
 
 @dataclass
@@ -111,8 +112,7 @@ class AssistantWorker:
             # First run: anchor at the latest message. History is NOT replayed:
             # starting the assistant must not surprise strangers with answers to
             # questions they asked days ago (same rule as the admin worker).
-            page = self.client.get(f"/groups/{self.group_id}/messages", since_seq=0, limit=500)
-            messages = page.get("messages") or []
+            messages = fetch_all_messages(self.client, self.group_id)
             if messages:
                 self.state.cursor_seq = max(
                     (int(m.get("created_seq") or 0) for m in messages), default=0
@@ -281,10 +281,10 @@ class AssistantWorker:
         所以这里吞掉读取异常，返回空列表（引擎照旧跑，只是这一轮它不记得）。
         """
         try:
-            page = self.client.get(f"/groups/{self.group_id}/messages", since_seq=0, limit=500)
+            messages = fetch_all_messages(self.client, self.group_id)
         except Exception:  # noqa: BLE001 - 记忆是加分项，不是前提
             return []
-        turns = thread_turns(page.get("messages") or [], before_seq=seq, asker_id=asker_id)
+        turns = thread_turns(messages, before_seq=seq, asker_id=asker_id)
         return memory_context(turns, assistant_id=self.harness_id, asker_id=asker_id)
 
     def _deliver(self, recipient: str, body: str) -> None:
@@ -389,7 +389,11 @@ def build_worker(args: argparse.Namespace, client: PlatformClient) -> AssistantW
     from app.assistant.loop import Budget
 
     fallback = tuple(m.strip() for m in args.models.split(",") if m.strip())
-    state_path = args.state_file or Path(settings.data_dir) / "assistant" / "worker-state.json"
+    # 状态文件按群分开：同一个助手窗口可以在多个项目群各跑一个 worker，
+    # 共用一个游标文件会互相覆盖、来回重放消息。
+    state_path = args.state_file or (
+        Path(settings.data_dir) / "assistant" / f"worker-state-{args.group}.json"
+    )
     return AssistantWorker(
         client=client,
         group_id=args.group,

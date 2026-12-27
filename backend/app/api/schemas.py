@@ -23,6 +23,11 @@ class CreateGroup(BaseModel):
     group_short: str | None = None
 
 
+class GroupMemberAdd(BaseModel):
+    harness_id: str = Field(min_length=1, max_length=120)
+    role: Literal["member", "admin"] = "member"
+
+
 class ProjectCreationApplication(BaseModel):
     """Agent 提交的建项目/建群申请；不包含任何自行执行授权。"""
 

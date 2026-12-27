@@ -45,6 +45,7 @@ npm ci
 npm run build          # 构建到 dist/
 npm run dev            # 本地开发（走 server/ 里的网关）
 npm run preview        # 预览构建产物（4174）
+npm test               # Node 单测（网关、供给器、项目匹配纯函数）
 npm run verify         # 跑 scripts/verify-*.mjs 全部冒烟脚本
 ```
 
@@ -55,10 +56,13 @@ npm run verify         # 跑 scripts/verify-*.mjs 全部冒烟脚本
 | `src/main.js` | 应用外壳：顶栏、项目大厅、办公室、开工配置对话框 |
 | `src/flat-office.*` | 办公室本体：任务表、任务详情、额度池、群聊、任务书、成员动态 |
 | `src/outputs.*` | **独立窗口**：各个窗口做完活之后都说了什么（按窗口分组） |
+| `observe.html` / `src/observe*` | **独立页面「运行观测」**：Token 用量、阶段耗时、窗口协作表现、Agent 网络与跨窗口时间线（顶栏「观测」进入） |
 | `src/human-actions.js` | 「人自己的动作」的状态门控（抄后端守卫，冒烟脚本会逐个核对） |
 | `src/project-workspace.*` | 项目大厅（项目列表、新建项目、连接 Harness） |
-| `src/opening-host.js` | 开工向导的宿主（群主填目标，管理员 Harness 细化并分派） |
-| `src/admin-agent.js` | 平台助手：巡检与上报，**只读**，不代任何人做决定 |
+| `src/opening-host.js` / `src/opening-meta.js` | 开工向导的宿主（群主填目标，管理员 Harness 细化并分派）；纯常量单独拆出，主包只留常量 |
+| `src/relay-workspace.js` | 转接项目视图（信箱、投递线、退回），只在打开转接项目时按需加载 |
+| `src/admin-agent.js` | 平台助手：巡检与上报，**只读**，不代任何人做决定；首次悬停/聚焦/点击才加载 |
+| `src/message-pages.js` | 群消息游标分页与增量读取（`since_seq` / `next_seq`，所有页读完） |
 | `server/` | 预览层网关：把浏览器的 `/api/formal/*` 转到正式平台，并按群裁剪 |
 | `contributions/office-opening-phone/` | 哈希锁定的组件，**不要改**（改动走它自己的流程） |
 | `scripts/verify-*.mjs` | 冒烟脚本（见下） |
@@ -73,6 +77,12 @@ npm run verify         # 跑 scripts/verify-*.mjs 全部冒烟脚本
 - `/api/formal/messages` —— 群消息（`mentions` 是平台的投递机制）；
 - `/api/formal/plan` —— 方案定稿（任务书的原文）；
 - `/api/formal/installers` —— 这台机器上装了哪些 Harness CLI、官方从哪装（见下）。
+
+### 项目成员
+
+- 成员关系按群持久化在平台：网关 `GET /status` 的 `project_members` 以 `/groups/{group}/members` 为准，只有成员接口读取失败时才回退到按任务历史推导。
+- 左栏「其它 N 个登记窗口未加入本项目」点开后，可以在线窗口点「加入这个项目」；成员窗口详情里的「移出这个项目」走同一个成员表。它们分别调用 `POST /api/formal/members` 与 `DELETE /api/formal/members/{harness_id}`，由网关带上当前 `X-Office-Group` 转发给平台。加入仍会发一条 `add-member` 群消息让管理员把待领取任务改派给新成员；移出只解除成员关系，不会自动停掉它的 worker。
+- 新建项目时勾选的成员同样写入平台，空项目与换浏览器后的成员表都不会丢。项目历史优先按平台 `project_id` 匹配，同名项目各自保留独立入口。
 
 ## 刷新之后还该在的东西
 
@@ -200,6 +210,30 @@ worker 分得清"没这个模型"和"用户在等点头"，不会一直重试。
 的（`{task_id}.a{attempt_no}`），不用先捞一遍事件才知道有哪些尝试。
 页面只读，不发任何写。
 
+## 运行观测（顶栏「观测」）
+
+`observe.html` 是只读的运行观测页，从顶栏「观测」进入。它把平台已有的只读接口
+（`/status`、`/tasks?basic=1`、`/events?limit=400`、`/stats`、`/roster`、`/pool`）
+合成一屏：
+
+- **关键指标**：Token 总量、模型调用、在线窗口、任务、合入与一次通过、阶段耗时；
+- **Token 用量趋势**：近 6 / 12 / 24 小时的小时桶堆叠柱（输入、输出、成员自报），
+  另有按窗口的用量排行、缓存命中率、模型与上游分布；
+- **阶段耗时**：按事件时间戳估算最后一轮「领取 → 提交 → 校验通过 → 合入」的
+  执行 / 校验 / 评审合入占比；
+- **Agent 网络与协作质量**：中心是管理员窗口，外圈是名册里的窗口；连线是事件里
+  跨窗口动作转换的次数（越粗越多）。协作质量来自 `group_stats` 的提交 / 返工 /
+  合入 / 一次通过 / 中位领取用时；
+- **跨窗口协作时间线与协作任务**：只把 harness 事件落在各窗口泳道里（人、调度器、
+  merge worker 不进泳道）；下方任务列表按状态筛选，每条显示五阶段轨迹与最近动作。
+
+页面每 30 秒自动刷新（标签页隐藏时不刷），也可以手动刷新；只发 `GET`，没有任何写请求。
+读失败的域保留上一次成功数据并显示顶部提示，不会把「没读到」显示成 0。
+口径边界：Token 分额度池与成员自报两本账；阶段耗时是事件时间戳的估算；
+没有逐轮上下文构成或工具耗时明细 —— 那些需要平台侧先补逐轮遥测字段。
+数据层纯函数在 `src/observe-data.js`（`src/observe-data.test.mjs` 单测），
+整页冒烟在 `scripts/verify-observe.mjs`（含空态、局部失败保留旧值、对比度与窄屏无溢出）。
+
 ## 与管理员对话：群里的与私聊
 
 平台只有**群消息**一种，但它可以带 `direct` 签名（R10 §19）：**定向消息**只有发送方与收件方
@@ -256,6 +290,34 @@ OFFICE_FORMAL_GROUP=office-formal
 
 ## 级联与懒加载约束（改样式或拆包前必读）
 
+## 首屏、轮询与懒加载（2026-12 优化）
+
+- **静态外壳**：`index.html` 直接输出顶栏、连接状态位与大厅骨架（`.ao-boot`），
+  JS 启动后不会先闪一片空白；`#adminAgentBtn` 也先占位，面板脚本加载后不再挤动顶栏。
+- **按需加载的 JS**：`admin-agent.js`（首次悬停/聚焦/点击）、`relay-workspace.js`
+  （打开转接项目）、`opening-host.js` + opening-phone（首次开工/预取）、
+  `flat-office.js`（进入项目）。它们的 **CSS 仍静态 import 在 `main.js` 原槽位**，
+  不随 JS 懒注入，否则级联翻转。
+- **大厅数据合并**：入口的 `/status` 传给大厅复用，不再重复请求；
+  `/projects?include_trashed=1` 一次取回有效项目与回收站；`/tasks?basic=1` 只取大厅计数。
+  历史卡与平台项目列表在数据到达前显示等高等骨架，避免「先空态、再内容」的整段跳动。
+- **大厅请求并行**：`main.js` 在等 `/status` 返回前就发出大厅自己的只读请求
+  （`/projects?include_trashed=1`、`/tasks?basic=1`、`/relay/overview`、`/installers?probe_local=false`），
+  挂载后直接消费这些响应，不再等 `/status` 回来才串行请求；每条仍只发一次。
+- **项目去重与焦点**：已经在项目历史里的平台项目（按 `platformProjectId` 精确匹配；
+  无平台 ID 的旧记录仅在平台名称与本地同名记录都唯一时按名称匹配）不再重复列在
+  「平台上已有的项目」。`render()` / 平台列表重画会记住焦点键并把键盘焦点送回原操作
+  按钮，异步操作被禁用期间也会保留；当前项目卡带 `aria-current="true"`。
+- **只刷看得见的东西**：大厅/办公室/转接只刷新当前可见页；标签页隐藏时跳过 15 秒轮询，
+  `visibilitychange` 回来补一轮；离开转接项目会 `destroy()` 它的轮询。助手名册只在助手
+  面板打开时拉；任务输出只在选中且运行中每秒查一次。
+- **消息增量**：首屏用 `fetchMessagesSince({sinceSeq: 0})` 翻完所有页，之后以返回的
+  `nextSeq` 为游标只取新增（`>500` 条不重复搬历史）；办公室、私聊页共用这套合并/去重。
+  刷新有单飞保护，定时轮询不会与手动刷新叠加。
+
+改这些行为时，至少跑 `npm test`（含 `message-pages.test.mjs`）、`npm run build` 与
+`node scripts/ci-stack.mjs`；冒烟脚本会核对首屏静态入口、懒加载面板与响应式布局。
+
 2026-11-17 一轮实证（design 对比度门禁 + 四态对照实验）固化的顺序约束：
 
 - **加载顺序即级联**：index 页 CSS 的实际顺序是 opening-host → flat-office →
@@ -278,4 +340,3 @@ OFFICE_FORMAL_GROUP=office-formal
 - **CI 真栈隔离**：ci-stack 起栈前探测 8848/4174，被占直接报端口与换端口变量；
   栈内要隔离 HOME（上游发现读 `Path.home()` 下的各家 CLI 配置）、XDG_DATA_HOME
   与 PATH（CLI stub），否则开发机的真配置会掩盖 CI 的缺口。
-

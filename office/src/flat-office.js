@@ -40,6 +40,7 @@ import { readInstallCache, writeInstallCache } from './install-cache.js';
 import { withGroup } from './office-scope.js';
 // 刷新之后还该在的：没提交完的草稿、刚才看到哪一页（凭据一格都不落盘）。
 import { forgetDraft, readDrafts, readViewState, writeDrafts, writeViewState } from './session-state.js';
+import { fetchMessagesSince } from './message-pages.js';
 
 const escape = escapeHtml;
 
@@ -241,7 +242,7 @@ function countBy(tasks) {
   return counts;
 }
 
-export function mountFlatOffice({ root, project: projectOf, onStart, onStatus, onAddMember }) {
+export function mountFlatOffice({ root, project: projectOf, onStart, onStatus, onAddMember, onRemoveMember }) {
   //: 当前项目在存储里的标识。草稿与视图状态都按它分区 —— 换项目后旧的那份
   //: 不该被读出来（办公室只挂载一次，切项目不重载页面，sessionStorage 同一份）。
   const scopeKey = () => String(((projectOf && projectOf()) || {}).id || '');
@@ -395,6 +396,8 @@ export function mountFlatOffice({ root, project: projectOf, onStart, onStatus, o
     modelTestResults: {},
     modelTesting: {},
     messages: [],
+    // 已同步到的消息游标：首屏从 0 读全，此后只取新增（>500 条时不重复搬历史）。
+    messagesCursor: 0,
     userKeys: [],
     userKeyPending: null,
     // 本群各窗口的任务账本（平台替窗口记着的清单）。读不到时保留上一份。
@@ -613,6 +616,11 @@ export function mountFlatOffice({ root, project: projectOf, onStart, onStatus, o
   };
 
   const api = (route, body_) => requestApi('/api/formal', route, body_);
+  const fetchMessageDelta = (sinceSeq) =>
+    fetchMessagesSince(
+      (since, limit) => api(`/messages?since_seq=${since}&limit=${limit}`),
+      { sinceSeq },
+    );
   // 经验确认也走办公室网关：由服务端带真实操作人凭据，浏览器不保存密钥。
   const experienceApi = (route, body_) => requestApi('/api/formal', route, body_);
 
@@ -621,10 +629,17 @@ export function mountFlatOffice({ root, project: projectOf, onStart, onStatus, o
     const response = await fetch(`/api/formal${route}`, {
       method: 'DELETE',
       cache: 'no-store',
-      headers: { 'X-Office-Formal': '1' },
+      // DELETE 与 GET/POST 一样属于当前项目群，必须带同一个 X-Office-Group。
+      headers: withGroup({ 'X-Office-Formal': '1' }),
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || `请求失败（${response.status}）`);
+    if (!response.ok) {
+      const detail = data && typeof data.error === 'object' ? data.error : null;
+      const text = detail
+        ? [detail.code, detail.message].filter(Boolean).join('：')
+        : String(data.error || `请求失败（${response.status}）`);
+      throw new Error(text);
+    }
     return data;
   };
 
@@ -651,9 +666,8 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
   /**
    * 本项目的人 —— **一份口径**，左栏与右栏都用它。
    *
-   * 平台口径（`/status` 的 `project_members`）优先：那是本群任务真正提到过的
-   * 窗口。平台还没建群、一个窗口都没起过活时（刚建好的项目）那份是空的，
-   * 那时用前端自己记的成员（人勾的那些）。
+   * 平台口径（`/status` 的 `project_members`）优先：现在它是本群持久化的成员表。
+   * 空项目/成员被移光时平台返回空数组，此时回退到前端自己记的成员（人勾的那些）。
    *
    * 绝不退到「平台上登记的全部窗口」：登记是**全局**的（每个项目共用同一批
    * 窗口），拿它当成员表，新项目一打开就凭空多出十个人（2026-11-18）。
@@ -664,6 +678,19 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
     return new Set(
       (platformMembers.length ? platformMembers : localMembers).map((id) => String(id)),
     );
+  }
+
+  /** 成员增删成功后立刻同步 `/status` 的成员列表，不等下一轮 15 秒刷新。 */
+  function syncStatusMembers(harnessId, present) {
+    const id = String(harnessId || '');
+    if (!id || !state.status) return;
+    const current = Array.isArray(state.status.project_members)
+      ? state.status.project_members.map((item) => String(item))
+      : [];
+    const next = present
+      ? Array.from(new Set([...current, id]))
+      : current.filter((item) => item !== id);
+    state.status = { ...state.status, project_members: next };
   }
 
   function adminIdentity() {
@@ -1419,6 +1446,32 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
 
   const briefDialog = buildPanelDialog('flatBrief', '任务书');
   const memberDialog = buildPanelDialog('flatMembers', '成员动态');
+  const joinDialog = buildPanelDialog('flatJoinWindows', '未加入本项目的窗口');
+  joinDialog.classList.add('is-compact', 'flat-join-dialog');
+  // 点「加入这个项目」：先写平台成员表，再发通知（与窗口页的加入按钮同一动作）。
+  joinDialog.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-act="join-window"]');
+    if (!button) return;
+    const harnessId = String(button.dataset.harness || '');
+    if (!harnessId) return;
+    button.disabled = true;
+    const originalLabel = button.textContent;
+    button.textContent = '正在加入…';
+    button.setAttribute('aria-busy', 'true');
+    const errorBox = joinDialog.querySelector('[data-join-error]');
+    if (errorBox) errorBox.textContent = '';
+    void addMemberToProject(harnessId).then((result) => {
+      if (result.ok) {
+        joinDialog.close();
+        render();
+      } else {
+        button.disabled = false;
+        button.textContent = originalLabel;
+        button.removeAttribute('aria-busy');
+        if (errorBox) errorBox.textContent = String(state.error || '加入失败');
+      }
+    });
+  });
   // 任务书对话框同样挂在 body 上，自己处理其中的按钮。
   briefDialog.addEventListener('click', (event) => {
     if (event.target.closest('[data-act="ask-admin-dispatch"]')) {
@@ -2013,6 +2066,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
         render();
       }));
       list.append(button);
+      return button;
     };
 
     const counts = countBy(state.tasks || []);
@@ -2072,6 +2126,8 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       state.view = { kind: 'assistant', id: ASSISTANT_ID };
       state.assistantScrollBottom = true;
       render();
+      // 助手面板才需要名册与现场细节：进入时立刻补一次，不等 3 秒定时器。
+      void refreshAssistantLive();
     }, false, assistantBusy);
     if (adminId) {
       // 登记名里常常已经带了「管理员」（"Codex · 管理员"）—— 再前缀一次就成了
@@ -2131,14 +2187,54 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
     // 没加入本项目的登记窗口只说一句，不一个个列出来：它们不是本项目的会话，
     // 一个个列出来会让「本项目有十个人」这种错觉成立。
     if (outsiders.length) {
-      addRow(
+      const outsiderRow = addRow(
         'window',
         null,
         `其它 ${outsiders.length} 个登记窗口未加入本项目`,
-        '在「查看成员执行情况」里能看全',
+        '点开可以查看并加入',
+        () => openJoinWindows(),
       );
+      outsiderRow.dataset.act = 'open-outsiders';
     }
     return list;
+  }
+
+  /** 左栏「其它 N 个登记窗口未加入本项目」点开后的列表：可以真把窗口加入本项目。 */
+  function openJoinWindows() {
+    const adminId = adminIdentity();
+    const projectMembers = projectMemberIdSet();
+    const rows = [];
+    for (const item of state.availability || []) {
+      const id = String(item.harness_id || '');
+      if (!id || id === adminId || id === ASSISTANT_ID || isPlatformAssistantHarness(item)) continue;
+      if (projectMembers.has(id)) continue;
+      rows.push(item);
+    }
+    const entries = rows
+      .map((item) => ({
+        item,
+        id: String(item.harness_id || ''),
+        joinable: item.status === 'online' && !isAdministratorHarness(item, adminId),
+      }))
+      .sort((a, b) => Number(b.joinable) - Number(a.joinable) || a.id.localeCompare(b.id));
+    const body = entries.length
+      ? `<p class="flat-note">这些窗口已经登记在本机，但还没有加入本项目。加入后会写入平台成员表，管理员会把还没人领的活改派给它；管理员窗口和平台助手不能作为普通成员加入。</p>
+         <ul class="flat-list flat-join-list">${entries.map(({ item, id, joinable }) => {
+           const name = harnessName(id) || id;
+           const status = windowStateText(id);
+           return `<li class="flat-join-item ${joinable ? 'is-joinable' : 'is-disabled'}"><div class="flat-join-main"><b>${escape(name)}</b><span>${escape(status)}${joinable ? '' : ' · 不能作为普通成员加入'}</span></div>${
+             joinable
+               ? `<button type="button" data-act="join-window" data-harness="${escape(id)}">加入这个项目</button>`
+               : ''
+           }</li>`;
+         }).join('')}</ul>
+         <p class="flat-note flat-join-error" data-join-error role="alert"></p>`
+      : '<p class="flat-empty">当前没有尚未加入本项目的登记窗口。</p>';
+    openPanel(joinDialog, {
+      title: '未加入本项目的窗口',
+      note: '加入后由平台持久化；管理员窗口与平台助手不算普通成员。',
+      body,
+    });
   }
 
   /** 大数字加千分位：token 到百万级，不分组根本读不出来。 */
@@ -2939,32 +3035,80 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
   }
 
   /**
-   * 中途把一个窗口加进这个项目，并**通知管理员**。
+   * 中途把一个窗口加进这个项目：**先落平台成员表，再通知管理员**。
    *
-   * 加人要让人知道：管理员据此知道，并把**还没人领的活**改派给它（已经在跑的活
-   * 不换人 —— 换人是人按条决定的）。
+   * 成员关系是平台事实（刷新/换浏览器还在）；通知只是让管理员知道，并把**还没人领
+   * 的活**改派给它（已经在跑的活不换人 —— 换人是人按条决定的）。持久化失败就不
+   * 发通知、不动本地；通知失败不回滚成员，但把原因如实摆出来。
+   * 返回 `{ok, notified}` 给“再开一个窗口”的流程等待结果。
    */
   async function addMemberToProject(harnessId) {
+    const id = String(harnessId || '').trim();
+    if (!id) return { ok: false, notified: false };
     const adminId = adminIdentity();
-    const name = harnessName(harnessId) || harnessId;
+    const name = harnessName(id) || id;
+    state.memberNote = '';
+    try {
+      await api('/members', { harness_id: id });
+    } catch (error) {
+      state.error = `加入失败：成员关系没能保存：${String((error && error.message) || error)}`;
+      render();
+      return { ok: false, notified: false };
+    }
+    // 成员关系已经写进平台：立刻同步本地项目/向导与状态栏，不等下一轮刷新。
+    syncStatusMembers(id, true);
+    onAddMember?.(id);
+    state.error = null;
+    render();
     try {
       await api('/messages', {
         body: `${name} 中途加入了这个项目。`,
         mentions: adminId ? [adminId] : [],
         refs: [
           'add-member',
-          `add-member-json:${harnessId}`,
+          `add-member-json:${id}`,
           ...(adminId ? ['to-admin'] : []),
         ],
       });
-      onAddMember?.(harnessId);
-      state.memberAdded = harnessId;
-      state.error = null;
+      const notified = Boolean(adminId);
+      if (notified) {
+        state.memberAdded = id;
+        state.memberNote = `${name} 已加入项目，并已通知管理员。`;
+      } else {
+        state.memberNote = `${name} 已加入项目；当前没有管理员窗口可通知。`;
+      }
       render();
+      return { ok: true, notified };
     } catch (error) {
-      state.error = `加入失败：${String((error && error.message) || error)}`;
+      state.error = `${name} 已加入项目，但没能通知管理员：${String((error && error.message) || error)}`;
       render();
+      return { ok: true, notified: false };
     }
+  }
+
+  /**
+   * 把一个窗口移出本项目：只删除成员关系，它做过的任务与历史保留。
+   * 必须先通过平台接口落盘；失败时不动本地成员，并如实显示原因。
+   */
+  async function removeMemberFromProject(harnessId) {
+    const id = String(harnessId || '').trim();
+    if (!id) return false;
+    const name = harnessName(id) || id;
+    state.memberNote = '';
+    try {
+      await apiDelete(`/members/${encodeURIComponent(id)}`);
+    } catch (error) {
+      state.error = `移出失败：${String((error && error.message) || error)}`;
+      render();
+      return false;
+    }
+    syncStatusMembers(id, false);
+    onRemoveMember?.(id);
+    if (state.memberAdded === id) state.memberAdded = '';
+    state.error = null;
+    state.memberNote = `${name} 已移出项目；已有任务与历史保留。`;
+    render();
+    return true;
   }
 
   /** 收费模型要人点头：问一次，答了才算。 */
@@ -4862,10 +5006,8 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
     const panel = document.createElement('section');
     panel.className = 'flat-detail flat-window';
     const info = (state.availability || []).find((item) => item.harness_id === harnessId) || null;
-    // 这个项目里的成员（开工时定的 + 中途加进来的）。
-    const projectMembers = new Set(
-      [((projectOf && projectOf()) || {}).members || []].map((id) => String(id)),
-    );
+    // 这个项目里的成员：与左栏共用一份口径（平台持久化成员优先，空时回退本地）。
+    const projectMembers = projectMemberIdSet();
     const name = harnessName(harnessId) || harnessId;
     // 它做过的活：现在是它的，**或者**最后领过它的是它（合入后平台会清空 owner，
     // 只看 now 会让窗口页永远是空的 —— 与任务表的归堆口径必须一致）。
@@ -4876,16 +5018,17 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
     const running = mine.filter((task) => isRunning(task));
     const done = mine.filter((task) => DONE_STATES.has(String(task.status)));
     const failed = mine.filter((task) => FAILED_STATES.has(String(task.status)));
-    const isAssistant = info ? isPlatformAssistantHarness(info) : false;
+    const isAssistant = isPlatformAssistantHarness({ harness_id: harnessId });
 
     const facts = [];
     facts.push(['状态', info ? windowStateText(info) : '未知']);
     // 还没在这个项目里的窗口：给一个「加入这个项目」——中途来的人也得能干活。
     const isMember = projectMembers.has(harnessId);
-    // 管理员窗口不算「要加进来的成员」：它是管理员（开工时就定下了）。
-    const isAdminWindow = harnessId === adminIdentity();
+    // 管理员窗口与平台助手不算「要加进来的成员」，也不提供「移出项目」。
+    const isAdminWindow = isAdministratorHarness({ harness_id: harnessId }, adminIdentity());
     const joinable =
-      Boolean(info) && !isMember && !isAdminWindow && info.status === 'online';
+      Boolean(info) && !isMember && !isAdminWindow && !isAssistant && info.status === 'online';
+    const removableMember = isMember && !isAdminWindow && !isAssistant;
     if (info && info.model) facts.push(['使用的模型', info.model]);
     if (info && info.degraded) facts.push(['降级', '该窗口当前处于降级状态']);
     if (info && info.usable === false) {
@@ -4914,9 +5057,16 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
           ${
             joinable
               ? `<button type="button" data-act="add-member" data-harness="${escape(harnessId)}">加入这个项目</button>`
-              : isMember
-                ? '<span class="flat-note">已在这个项目里</span>'
-                : ''
+              : ''
+          }
+          ${
+            isMember
+              ? `<span class="flat-note">已在这个项目里</span>${
+                  removableMember
+                    ? `<button type="button" data-act="remove-member" data-harness="${escape(harnessId)}" title="移出后不再算作本项目成员；已有任务与历史保留">移出项目</button>`
+                    : ''
+                }`
+              : ''
           }
           ${
             isAssistant
@@ -5267,6 +5417,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       String((item && item.name) || '').includes('新增'),
     ).length;
     const name = `${label} · 新增${created + 1}`;
+    state.memberNote = '';
     try {
       await api('/harnesses', {
         source_harness_id: brand,
@@ -5278,8 +5429,14 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       render();
       return;
     }
-    // 注册成功：加进这个项目（与「加入这个项目」同一个动作）。
-    addMemberToProject(instanceId);
+    // 注册成功：先加进这个项目（与「加入这个项目」同一个动作），并**等它落盘**。
+    // 成员关系没保存就不往下起 worker —— 不然界面说它能干活，它却不属于本项目。
+    const joined = await addMemberToProject(instanceId);
+    if (!joined.ok) {
+      state.error = `新窗口已注册，但没能加进项目：${String(state.error || '未知原因').replace(/^加入失败：/, '')}`;
+      await refresh();
+      return;
+    }
     // 再让它**真能干活**：没凭据就签发、没 worker 就起一个它自己的。
     // 这一步失败不能说成成功——人以为新窗口能用了，实际领不到活。
     try {
@@ -5292,8 +5449,9 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
         (error && error.message) || error,
       )}（凭据或 worker 没起来，它现在领不到活）`;
     }
-    state.error = null;
-    state.memberAdded = instanceId;
+    // 开启通知管理员失败时保留 addMemberToProject 写下的错误，不能抹成成功。
+    if (joined.notified) state.error = null;
+    state.memberAdded = joined.notified ? instanceId : '';
     await refresh();
   }
 
@@ -8371,7 +8529,13 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       return;
     }
     if (button.dataset.act === 'add-member') {
+      button.disabled = true;
       void addMemberToProject(String(button.dataset.harness || ''));
+      return;
+    }
+    if (button.dataset.act === 'remove-member') {
+      button.disabled = true;
+      void removeMemberFromProject(String(button.dataset.harness || ''));
       return;
     }
     if (button.dataset.act === 'provision-window') {
@@ -8912,7 +9076,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
     }
   }
 
-  async function refresh(options) {
+  async function runRefresh(options) {
     // 人点了刷新 → 顺手**重探一遍**池子（新增的免费额度、变成收费的额度都要知道）。
     // 平时 15 秒的自动刷新不探：探一次要问二十几个上游。
     const wantProbe = Boolean(options && options.probe);
@@ -8958,6 +9122,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       state.chatOpen = new Set();
       state.messages = [];
       state.messagesLoaded = false;
+      state.messagesCursor = 0;
       state.availability = [];
       state.loaded = false;
       state.roster = null;
@@ -9134,14 +9299,20 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
         offline: state.availability.length - online,
       });
       const failed = (error) => ({ __error: String((error && error.message) || error) });
+      // 首屏从 0 读全（翻完所有页），之后只带上一轮游标取增量。
+      const messageSince = state.messagesLoaded
+        ? Math.max(0, Number(state.messagesCursor) || 0)
+        : 0;
+      // 名册只服务助手面板；不在那一页时不每轮都拉。
+      const needAssistantRoster = state.view && state.view.kind === 'assistant';
       const [pool, plan, messages, live, roster, runs] = await Promise.all([
         probed ? Promise.resolve(probed) : api('/pool').catch(failed),
         api('/plan').catch(failed),
-        api('/messages?since_seq=0&limit=500').catch(failed),
+        fetchMessageDelta(messageSince).catch(failed),
         // 助手此刻的状态：收到没、在忙什么、答完没。读不到就留旧值。
         api('/assistant/live').catch(failed),
         // 本群名册：谁在线、在忙什么、谁是管理员。
-        api('/roster').catch(failed),
+        needAssistantRoster ? api('/roster').catch(failed) : Promise.resolve(null),
         // 助手这一轮做了什么（引擎写在服务器本地的 trace，这里读成摘要）。
         api('/assistant/runs').catch(() => ({ runs: [] })),
         loadUserKeys(),
@@ -9181,7 +9352,32 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       }
       if (messages.__error) state.errors.messages = messages.__error;
       else {
-        state.messages = messages.messages || [];
+        const incoming = Array.isArray(messages.messages) ? messages.messages : [];
+        if (state.messagesLoaded && messageSince > 0) {
+          // 增量合并：按 message_id 去重；旧测试替身忽略 since_seq 返回全量时，
+          // 按 created_seq 过滤掉已读行，避免重复追加或旧消息覆盖新状态。
+          const byId = new Map();
+          for (const message of state.messages) {
+            const key = String((message && (message.message_id || `seq:${message.created_seq}`)) || '');
+            if (key) byId.set(key, message);
+          }
+          for (const message of incoming) {
+            const seq = Number((message && message.created_seq) || 0);
+            if (seq && seq <= messageSince) continue;
+            const key = String((message && message.message_id) || `seq:${seq}`);
+            if (key) byId.set(key, message);
+          }
+          state.messages = [...byId.values()].sort(
+            (a, b) => Number((a && a.created_seq) || 0) - Number((b && b.created_seq) || 0),
+          );
+        } else {
+          state.messages = incoming;
+        }
+        state.messagesCursor = Math.max(
+          Number(state.messagesCursor) || 0,
+          Number(messages.nextSeq) || 0,
+          ...state.messages.map((message) => Number((message && message.created_seq) || 0)),
+        );
         state.errors.messages = '';
         // 只有成功才宣布“读到了”；失败保留旧消息，不把失败翻译成暂无消息。
         state.messagesLoaded = true;
@@ -9193,7 +9389,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       // 助手此刻在干什么：读到就更新；读失败就**保留上一份**（不把失败说成
       // "它没在动" —— 那会把一次网络抖动说成平台停摆）。
       if (!live.__error) state.assistantLive = live.live || null;
-      if (!roster.__error) state.roster = roster || null;
+      if (roster && !roster.__error) state.roster = roster || null;
       state.events = events.events || [];
       // 人话从平台来（问过的会缓存，不会每 15 秒问一次）。
       await loadWording();
@@ -9212,6 +9408,20 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
     if (signature === state.viewSignature) return;
     state.viewSignature = signature;
     render();
+  }
+
+  // 单飞：定时轮询撞上上一轮未归时不叠加；手动刷新（probe）等在途跑完后补一次，
+  // 避免「点刷新没探池」「慢接口越堆越多」。
+  let refreshInFlight = null;
+  function refresh(options) {
+    if (refreshInFlight) {
+      if (!(options && options.probe)) return refreshInFlight;
+      return refreshInFlight.then(() => refresh(options));
+    }
+    refreshInFlight = runRefresh(options).finally(() => {
+      refreshInFlight = null;
+    });
+    return refreshInFlight;
   }
 
   /**
@@ -9290,6 +9500,9 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
     const ledger = (state.ledgerBooks || [])
       .map((book) => `${book.harness_id}:${book.total}:${book.open}:${book.updated_at || ''}`)
       .join('|');
+    const projectMembers = Array.isArray(state.status?.project_members)
+      ? state.status.project_members.map(String).sort().join(',')
+      : '-';
     return [
       state.source,
       state.loaded ? 1 : 0,
@@ -9309,6 +9522,7 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
       projectRequests,
       agentApplications,
       ledger,
+      projectMembers,
       state.error || '',
       Object.values(state.errors).join('|'),
       state.memberNote || '',
@@ -9331,9 +9545,12 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
    * 滚到的位置弹回去）。所以这里只在助手面板开着时重画那一块。
    */
   async function refreshAssistantLive() {
+    const inAssistantView = Boolean(state.view && state.view.kind === 'assistant');
     const [live, roster] = await Promise.all([
       api('/assistant/live').catch(() => null),
-      api('/roster').catch(() => null),
+      // Only the assistant pane reads the group roster; don't poll it every 3s
+      // while the user is looking at tasks or chat.
+      inAssistantView ? api('/roster').catch(() => null) : Promise.resolve(null),
     ]);
     let changed = false;
     if (live && !live.error) {
@@ -9364,9 +9581,10 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
 
   async function refreshLive() {
     const task = state.selected;
-    if (!task || !isRunning(task)) return;
+    if (!task || !isRunning(task) || document.hidden || root.hidden) return;
+    const taskId = task.task_id;
     const data = await api(`/tasks/${encodeURIComponent(task.task_id)}/output`).catch(() => null);
-    if (!data) return;
+    if (!data || !state.selected || state.selected.task_id !== taskId) return;
     const before = String((state.output && state.output.output && state.output.output.stdout) || '');
     state.output = data;
     const after = String((data && data.output && data.output.stdout) || '');
@@ -9381,22 +9599,39 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
     box.outerHTML = liveOutputBlock();
   }
 
-  const timer = setInterval(() => void refresh(), 15000);
+  // 页面在后台、或办公室被大厅/转接页盖住时，不轮询。回到前台或重新进入
+  // 办公室时再补一轮；这样隐藏标签页不再持续耗网络与 CPU。
+  const timer = setInterval(() => {
+    if (!document.hidden && !root.hidden) void refresh();
+  }, 15000);
   // 助手这一条线**单独**跑得更勤（3 秒）：整块刷新 15 秒一次，人发完一句
   // 要等十几秒才看见"它收到了"——这个等待本身就是"不知道送达没有"。
   // 这一轮只换助手相关的两块（现场状态与名册），不整页重画。
-  const assistantTimer = setInterval(() => void refreshAssistantLive(), 3000);
+  const assistantTimer = setInterval(() => {
+    if (!document.hidden && !root.hidden && state.view.kind === 'assistant') {
+      void refreshAssistantLive();
+    }
+  }, 3000);
   // 正在跑的活 4 秒一轮（只有选中它的时候才有请求）。
-  const liveTimer = setInterval(() => void refreshLive(), 4000);
+  const liveTimer = setInterval(() => {
+    if (!document.hidden && !root.hidden) void refreshLive();
+  }, 4000);
   // 「测试模型」那一页：探测在跑的时候才去问一次（探完一家就长出来一格）。
   // 不在那一页、或者已经探完，就不发请求。
   const probeTimer = setInterval(() => {
+    if (document.hidden || root.hidden) return;
     const probing = state.rosterProbe && state.rosterProbe.running;
     if (!probing || state.view.kind !== 'model-test') return;
     void refreshRosterProbe().then((snapshot) => {
       if (snapshot) render();
     });
   }, 800);
+  const onVisibilityChange = () => {
+    if (document.hidden || root.hidden) return;
+    void refresh();
+    if (state.view.kind === 'assistant') void refreshAssistantLive();
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
   root.innerHTML = `
     <div class="flat-loading" role="status" aria-label="正在读取项目任务与交付状态">
       <div class="flat-loading-head" aria-hidden="true"><span class="flat-skeleton"></span></div>
@@ -9412,8 +9647,10 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
     refresh,
     stop: () => {
       clearInterval(timer);
+      clearInterval(assistantTimer);
       clearInterval(liveTimer);
       clearInterval(probeTimer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     },
   };
 }

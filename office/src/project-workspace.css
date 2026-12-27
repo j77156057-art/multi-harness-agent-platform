@@ -383,3 +383,42 @@ dialog:not([open]) { display: none !important; }
   .project-card-side { gap: 5px; }
   .project-card-open, .project-card-remove { padding-inline: 8px; }
 }
+/* 移动端项目卡：标题整行可用，状态与操作下移一行；不再把标题挤成 "d…"。 */
+@media (max-width: 760px) {
+  .project-card {
+    grid-template-columns: 40px minmax(0, 1fr);
+    gap: 8px 10px;
+    align-items: start;
+    padding: 14px 6px;
+  }
+  .project-card-icon { grid-column: 1; grid-row: 1; width: 40px; height: 40px; margin-top: 2px; }
+  .project-card-main { grid-column: 2; grid-row: 1; min-width: 0; }
+  .project-card-main strong {
+    display: -webkit-box;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+  .project-card-main span { margin-top: 4px; white-space: normal; overflow-wrap: anywhere; line-height: 1.45; }
+  .project-card-side {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 2px;
+  }
+  .project-card-actions { margin-left: auto; flex-wrap: wrap; gap: 4px; }
+  .project-card-status { grid-column: auto; grid-row: auto; justify-self: auto; }
+  .project-card-open, .project-card-rename, .project-card-remove {
+    min-height: 44px;
+    padding-inline: 10px;
+    font-size: 12px;
+  }
+  .project-card-rename { color: var(--ao-accent-ink); }
+  .project-card-remove { color: var(--ao-text-soft); }
+  .project-platform-open { min-height: 44px; }
+}

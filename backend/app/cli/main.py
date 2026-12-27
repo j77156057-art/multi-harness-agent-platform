@@ -278,7 +278,45 @@ class Commands:
         )
 
     def log(self, a: argparse.Namespace) -> Any:
-        return self._get(f"/groups/{a.group}/messages", {"since_seq": a.since})
+        """按游标读全群聊：不再把第一页 100 条当成全部历史。"""
+        collected: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        cursor = int(a.since or 0)
+        next_seq = cursor
+        for _ in range(1000):
+            page = self._get(
+                f"/groups/{a.group}/messages",
+                {"since_seq": cursor, "limit": 500},
+            )
+            messages = page.get("messages") if isinstance(page, dict) else None
+            if not isinstance(messages, list) or not messages:
+                break
+            for message in messages:
+                if not isinstance(message, dict):
+                    continue
+                message_id = str(message.get("message_id") or "")
+                if message_id and message_id in seen:
+                    continue
+                if message_id:
+                    seen.add(message_id)
+                collected.append(message)
+            advanced = page.get("next_seq")
+            if advanced is None:
+                # 兼容不带 next_seq 的旧响应：以本页最后一条的 seq 为准。
+                last = messages[-1] if isinstance(messages[-1], dict) else {}
+                advanced = last.get("created_seq", cursor)
+            try:
+                advanced = int(advanced)
+            except (TypeError, ValueError):
+                advanced = cursor
+            if advanced > next_seq:
+                next_seq = advanced
+            if not page.get("has_more"):
+                break
+            if advanced <= cursor:
+                break
+            cursor = advanced
+        return {"messages": collected, "next_seq": next_seq, "has_more": False}
 
 
 def build_parser() -> argparse.ArgumentParser:

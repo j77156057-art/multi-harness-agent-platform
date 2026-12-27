@@ -116,6 +116,13 @@ class Settings:
         #: 是否真的删。默认 **False**：只报不删，先看一轮"本来会删哪些、多少 MB"，
         #: 人确认之后再置 1。删证据这件事没有"事后能回滚"。
         self.archive_prune_enabled: bool = _env_bool("AP_ARCHIVE_PRUNE_ENABLED", False)
+        #: 数据生命周期清理周期（秒）：助手 trace / 孤儿 live 文件 / 失效 key 文件；
+        #: 默认每天一次，``0`` 关掉。
+        self.data_prune_seconds: int = int(os.environ.get("AP_DATA_PRUNE_SECONDS", "86400"))
+        #: 助手 trace（``data/assistant/trace/run-*.jsonl``）保留天数。
+        self.assistant_trace_keep_days: int = int(
+            os.environ.get("AP_ASSISTANT_TRACE_KEEP_DAYS", "30")
+        )
         #: 窗口能力探测的兜底周期。正常由 worker 每 300s 自报，这个只负责"探测面别
         #: 整天空白"；``0`` 关掉。
         self.probe_heartbeat_seconds: int = int(

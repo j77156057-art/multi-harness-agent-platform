@@ -189,6 +189,23 @@ def test_operator_can_read_events_and_chat(tmp_path: Path) -> None:
     assert any(e["event_name"] == "plan.approve" for e in events["events"]), events
 
 
+def test_cli_log_reports_last_message_seq_as_next_seq_on_the_final_page(tmp_path: Path) -> None:
+    """has_more=false 的最后一页也要把 next_seq 推到本页最后一条，不能停在 since。"""
+    client, _database = make_client(tmp_path)
+    _ok(client, "project-create", "P-1", "--name", "demo")
+    _ok(client, "group-create", "G-1", "--project", "P-1", "--name", "group")
+    first = _ok(client, "say", "--group", "G-1", "--author", "alice", "--body", "one")
+    second = _ok(client, "say", "--group", "G-1", "--author", "alice", "--body", "two")
+
+    log = _ok(client, "log", "--group", "G-1")
+    assert [m["body"] for m in log["messages"]] == ["one", "two"]
+    assert log["next_seq"] == second["seq"]
+
+    later = _ok(client, "log", "--group", "G-1", "--since", str(first["seq"]))
+    assert [m["body"] for m in later["messages"]] == ["two"]
+    assert later["next_seq"] == second["seq"]
+
+
 def test_cli_reports_api_errors_with_the_envelope(tmp_path: Path) -> None:
     """API 错误要以错误信封 + 退出码 1 呈现，而不是堆栈回溯。"""
     client, _database = make_client(tmp_path)

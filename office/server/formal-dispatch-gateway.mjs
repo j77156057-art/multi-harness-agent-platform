@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 import { createWindowProvisioner } from './window-provisioner.mjs';
 import { createAdminWorkerProvisioner } from './admin-worker-provisioner.mjs';
+import { createAssistantWorkerProvisioner } from './assistant-worker-provisioner.mjs';
 import { createTerminalSessions } from './terminal-session.mjs';
 import { clearRelayProject, readRelayOverview, writeRelayProject } from './relay-overview.mjs';
 import { WebSocketServer } from 'ws';
@@ -28,6 +29,25 @@ const goalAdministrator=refs=>{
   return '';
 };
 const ident=s=>typeof s==='string'&&/^[A-Za-z0-9_-]{1,100}$/.test(s);
+// 开工向导把本次选中的执行成员放在目标信封里（project-goal-json:<json> 的 members）。
+// 经向导开工的项目没有走「新建项目」勾选成员那一步；把它们同步进平台成员表，
+// 持久化成员空着时 /status 才不会把这些真正接活的窗口当成未加入。
+const goalMembers=refs=>{
+  if(!Array.isArray(refs))return [];
+  const out=new Set();
+  for(const ref of refs){
+    const text=String(ref||'');
+    if(!text.startsWith('project-goal-json:'))continue;
+    try{
+      const envelope=JSON.parse(text.slice('project-goal-json:'.length));
+      for(const raw of Array.isArray(envelope?.members)?envelope.members:[]){
+        const id=String(raw||'').trim();
+        if(id&&ident(id))out.add(id);
+      }
+    }catch{continue;}
+  }
+  return [...out].slice(0,100);
+};
 // 分配：一条任务在轮次里被定给了谁。轮次读面的形状是
 // `{rounds:[{round_id,group_id,state,tasks[],applications[],assignments[]}]}`，
 // assignments 上带 `allocation_id / task_id / harness_id / state / revision / claimed_at`。
@@ -530,21 +550,37 @@ export function createFormalGateway(config={}){
           try{applicantIdentity=memberEnabled?await memberScope():await adminScope();}
           catch(error){applicantError=String(error?.message||error);}
         }
-        // 后台的 harness 注册表是全局的：所有项目共用同一批登记窗口。真正的成员关系
-        // 只能从本项目已派发的任务里推导（指定执行者 / 持有者 / 提交者 / 审查者），
-        // 否则新开一个项目会把别的项目的窗口也算进巡检摘要。
+        // 后台的 harness 注册表是全局的：所有项目共用同一批登记窗口。成员关系以
+        // 平台持久化的 group_members 为准；只有旧后端读不到成员表时才从本群任务推导。
         const scoped=await call('/groups/'+encodeURIComponent(groupId)+'/tasks');
         if((scoped.tasks||[]).some(t=>t.group_id&&t.group_id!==groupId))throw fail(502,'task_scope_mismatch');
-        // The raw `/tasks` payload carries `assigned_harness_ids_json`; only the
-        // gateway's own `safeTask()` parses it. Reading the raw row directly is
-        // how the roster briefly came back empty.
-        const targets=t=>Array.isArray(t.assigned_harness_ids)?t.assigned_harness_ids
-          :JSON.parse(t.assigned_harness_ids_json||'[]');
+        // 成员表成功返回（包括空数组）就以它为准：空项目/把成员移光也是真实的 0，
+        // 不能拿任务历史补回来 —— 否则 DELETE 完一刷新，被移出的人又从旧任务里复活。
+        let persistedMembers=null;
+        try{
+          const roster=await call('/groups/'+encodeURIComponent(groupId)+'/members');
+          if(Array.isArray(roster&&roster.members)){
+            persistedMembers=roster.members
+              .map(row=>typeof row==='string'?row:String(row&&row.harness_id||''))
+              .filter(Boolean);
+          }
+        }catch{
+          // 旧后端没有成员接口 / 读取失败：回退到任务推导，不拖垮 /status。
+        }
         const seen=new Set();
-        for(const t of scoped.tasks||[]){
-          for(const id of targets(t)) if(id) seen.add(id);
-          if(t.owner) seen.add(t.owner);
-          if(t.reviewer_harness_id) seen.add(t.reviewer_harness_id);
+        if(persistedMembers!==null){
+          for(const id of persistedMembers) seen.add(id);
+        }else{
+          // The raw `/tasks` payload carries `assigned_harness_ids_json`; only the
+          // gateway's own `safeTask()` parses it. Reading the raw row directly is
+          // how the roster briefly came back empty.
+          const targets=t=>Array.isArray(t.assigned_harness_ids)?t.assigned_harness_ids
+            :JSON.parse(t.assigned_harness_ids_json||'[]');
+          for(const t of scoped.tasks||[]){
+            for(const id of targets(t)) if(id) seen.add(id);
+            if(t.owner) seen.add(t.owner);
+            if(t.reviewer_harness_id) seen.add(t.reviewer_harness_id);
+          }
         }
         json(res,200,{configured:true,connected:true,project_id:config.project,group_id:groupId,operator,operator_type:'human',
           // `identity` 是网关当前**以谁的管理员身份**动作——由平台配置决定，不是常量。
@@ -879,9 +915,27 @@ export function createFormalGateway(config={}){
         let body;try{body=JSON.parse(raw);}catch{throw fail(400,'invalid_json');}
         if(!body||Array.isArray(body)||Object.keys(body).some(k=>k!=='harness_id')||typeof body.harness_id!=='string')
           throw fail(400,'invalid_stop_request');
-        try{ json(res,200,await provisioner.stop(body.harness_id)); }
+        try{ json(res,200,await provisioner.stop(body.harness_id,{group:groupId})); }
         catch(error){ throw fail(error.status||503, error.message||'window_stop_failed'); }
         return true;
+      }
+      // 项目成员关系：成员表是当前项目群的事实源，浏览器只给 harness_id。
+      // 一律用 operator（人）凭据转发，不能借用管理员/窗口的身份写成员。
+      if(req.method==='POST'&&route==='/members'){
+        let raw='';for await(const chunk of req){raw+=chunk;if(Buffer.byteLength(raw)>4000)throw fail(413,'body_too_large');}
+        let body;try{body=JSON.parse(raw);}catch{throw fail(400,'invalid_json');}
+        if(!body||Array.isArray(body)||Object.keys(body).some(k=>k!=='harness_id')||typeof body.harness_id!=='string'||!ident(body.harness_id))
+          throw fail(400,'invalid_member_id');
+        const answer=await callRaw('/groups/'+encodeURIComponent(groupId)+'/members','POST',{harness_id:body.harness_id});
+        json(res,answer.status,answer.data);return true;
+      }
+      if(req.method==='DELETE'&&route.startsWith('/members/')){
+        let harnessId='';
+        try{harnessId=decodeURIComponent(route.slice('/members/'.length));}
+        catch{throw fail(400,'invalid_member_id');}
+        if(!ident(harnessId))throw fail(400,'invalid_member_id');
+        const answer=await callRaw('/groups/'+encodeURIComponent(groupId)+'/members/'+encodeURIComponent(harnessId),'DELETE');
+        json(res,answer.status,answer.data);return true;
       }
       if(req.method==='GET'&&route==='/availability'){        // 谁现在能用、用的哪个模型、最近有没有失败（平台侧的事实）。
         const availability=await call('/adapter/availability');
@@ -1008,6 +1062,9 @@ export function createFormalGateway(config={}){
         let body;try{body=JSON.parse(raw||'{}');}catch{throw fail(400,'invalid_json');}
         const name=String((body&&body.name)||'').trim();
         if(!name||name.length>120)throw fail(400,'invalid_project_name');
+        const requestedMembers=Array.isArray(body&&body.members)
+          ? [...new Set(body.members.map(id=>String(id||'').trim()).filter(Boolean))] : [];
+        if(requestedMembers.length>100||requestedMembers.some(id=>!ident(id)))throw fail(400,'invalid_project_members');
         const projectId='proj-'+crypto.randomUUID().replace(/-/g,'').slice(0,12);
         const created=await callRaw('/projects','POST',{project_id:projectId,name});
         if(created.status>=400){json(res,created.status,created.data);return true;}
@@ -1019,7 +1076,15 @@ export function createFormalGateway(config={}){
           json(res,group.status,{error:{code:'project_group_failed',message:'项目建好了，但它的群没建起来：'+(group.data?.error?.message||''),details:{project_id:projectId}}});
           return true;
         }
-        json(res,200,{project_id:projectId,group_id:groupId,name});return true;
+        // 成员关系持久化到平台（不再只活在浏览器 localStorage）：空项目也能记住谁属于它。
+        const failedMembers=[];
+        for(const harnessId of requestedMembers){
+          try{
+            const added=await callRaw('/groups/'+encodeURIComponent(groupId)+'/members','POST',{harness_id:harnessId});
+            if(added.status>=400) failedMembers.push(harnessId);
+          }catch{ failedMembers.push(harnessId); }
+        }
+        json(res,200,{project_id:projectId,group_id:groupId,name,members:requestedMembers.filter(id=>!failedMembers.includes(id)),failed_members:failedMembers});return true;
       }
       if(req.method==='POST'&&/^\/projects\/[A-Za-z0-9_-]{1,120}\/(rename|trash|restore)$/.test(route)){
         // 改名只改给人看的名字（id 不动）；移除 = 进回收站，一周内可找回。
@@ -1343,6 +1408,16 @@ export function createFormalGateway(config={}){
           const ready=await adminProvisioner.ensure({harnessId:goalAdmin,group:groupId});
           if(!ready.ready)throw fail(503,'admin_worker_not_ready: '+String(ready.reason||''));
         }
+        // 问到平台助手（office-assistant 的定向消息）：先确保这个群有已锚定的
+        // 助手 worker，否则新项目的问题会被首轮锚定当历史跳过。失败不拦消息。
+        if(body.direct&&Array.isArray(body.mentions)&&body.mentions.includes('office-assistant')){
+          try{ await assistantProvisioner.ensure({group:groupId}); }catch{ /* 保持旧行为：消息照发 */ }
+        }
+        // 向导里选中的成员同时写入本群成员表（幂等；失败不拦目标本身）。
+        for(const member of goalMembers(body.refs)){
+          try{ await callRaw('/groups/'+encodeURIComponent(groupId)+'/members','POST',{harness_id:member}); }
+          catch{ /* 成员落表失败不拦目标：管理员仍可据信封里的成员派活 */ }
+        }
         const result=await call('/groups/'+encodeURIComponent(groupId)+'/messages',{author_kind:'human',author_id:operator,
           body:body.body,mentions:body.mentions||[],...(body.task_id?{task_id:body.task_id}:{}),refs:body.refs||[],
           ...(body.direct?{direct:true}:{})});
@@ -1534,6 +1609,14 @@ export function createFormalGateway(config={}){
   // 目标交到哪个群，就得先让管理员在这个群里就位（见 admin-worker-provisioner.mjs
   // 顶上那段为什么）。
   const adminProvisioner=createAdminWorkerProvisioner({
+    repoRoot,
+    python:config.pythonPath,
+    dataDir:path.join(repoRoot,'data'),
+    upstream:config.upstream,
+  });
+  // 平台助手 worker：同样一进程一个群。只在一个群里起过助手时，新项目的助手
+  // 面板问了也没人答；把问题交出去之前先让这个群的助手就位并锚定。
+  const assistantProvisioner=createAssistantWorkerProvisioner({
     repoRoot,
     python:config.pythonPath,
     dataDir:path.join(repoRoot,'data'),

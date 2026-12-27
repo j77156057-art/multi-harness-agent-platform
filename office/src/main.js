@@ -16,12 +16,13 @@
  */
 
 import '../contributions/office-opening-phone/office-opening-phone.css';
-import '../contributions/office-opening-phone/office-opening-phone.js';
 import './opening-host.css';
-import { mountOpeningHost, OPENING_GOAL_MAX, openingProjectName } from './opening-host.js';
+import { OPENING_GOAL_MAX, openingProjectName } from './opening-meta.js';
 import './flat-office.css';
-import { mountProjectWorkspace } from './project-workspace.js';
-import { mountRelayWorkspace } from './relay-workspace.js';
+import { mountProjectWorkspace, prefetchLobbyData } from './project-workspace.js';
+// 转接页 JS 按需加载，但样式仍留在原来的级联位置（在 app-shell / 主题之前），
+// 避免动态注入 CSS 晚于覆盖规则导致顺序翻转。
+import './relay-workspace.css';
 import { isAdministratorHarness, isInstanceWindow, isPlatformAssistantHarness } from './harness-roles.js';
 import { openingCandidateWindows } from './opening-candidates.js';
 // 终端面板按需 import（见下面「终端」按钮）；这里不静态引入 xterm。
@@ -33,6 +34,8 @@ const $ = (selector) => document.querySelector(selector);
 
 // ---------------------------------------------------------------- 平台状态
 
+// 大厅的只读请求与 `/status` 同时发出：平台项目不再排在整个状态接口之后串行等待。
+const lobbyPrefetch = prefetchLobbyData();
 const status = await formal('/api/formal/status', { cache: 'no-store' })
   .then((response) => (response.ok ? response.json() : null))
   .catch(() => null);
@@ -83,34 +86,6 @@ const wizardWindows = () => openingCandidateWindows(liveHarnesses);
 
 // ---------------------------------------------------------------- 外壳
 
-const app = $('#app');
-app.innerHTML = `
-  <header class="ao-topbar">
-    <div class="ao-brand">
-      <span class="ao-mark" aria-hidden="true">AO</span>
-      <div class="ao-brand-text">
-        <strong>Agent Office</strong>
-        <span id="aoScope">协作控制台</span>
-      </div>
-    </div>
-    <div class="ao-topbar-actions">
-      <span class="ao-conn" id="aoConn"><i></i><span>正在连接平台…</span></span>
-      <button class="ao-btn" id="aoStartBtn" type="button" hidden>开工配置</button>
-      <button class="ao-btn" id="aoRefreshBtn" type="button" aria-label="刷新" title="重新读平台的数据，并重新探一遍额度池"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 6.2a8 8 0 0 1 13 3.3M4.9 14.5a8 8 0 0 0 13 3.3"/></svg><span>刷新</span></button>
-      <span id="aoTopActions" class="ao-topbar-actions"></span>
-      <button class="ao-btn" id="aoTerminalBtn" type="button" title="在本机开一个真终端：装 CLI、登录都要用到它">终端</button>
-      <button class="ao-btn" id="aoLobbyBtn" type="button">项目列表</button>
-      <span class="ao-user" title="你就是群主：项目里的事都由你拍板">群主</span>
-    </div>
-  </header>
-  <main class="ao-main">
-    <section class="ao-lobby" id="aoLobby"></section>
-    <section class="ao-workspace flat-office" id="aoWorkspace" hidden></section>
-    <section class="ao-workspace" id="aoRelay" hidden></section>
-  </main>
-  <div id="aoOpening"></div>
-`;
-
 // 顶栏的「刷新」：重读平台的数据，**并**重新探一遍额度池 ——
 // 新增的免费额度、变成收费的额度，都要人知道。
 $('#aoRefreshBtn')?.addEventListener('click', async () => {
@@ -122,12 +97,12 @@ $('#aoRefreshBtn')?.addEventListener('click', async () => {
     if (!$('#aoLobby').hidden) {
       // 大厅有自己的数据：项目历史、平台项目、窗口名册、回收站与 CLI。
       await projectWorkspace.refresh();
-    } else {
-      await Promise.all([
-        office?.refresh?.({ probe: true }),
-        // 转接项目看的是信箱，不是平台任务：两页都叫「刷新」，各刷各的。
-        relayView?.refresh?.(),
-      ]);
+    } else if (!$('#aoWorkspace').hidden) {
+      // 只刷当前看得见的那一页；隐藏的办公室/转接不再在后台各跑一轮。
+      await office?.refresh?.({ probe: true });
+    } else if (!$('#aoRelay').hidden) {
+      // 转接项目看的是信箱，不是平台任务。
+      await relayView?.refresh?.();
     }
   } finally {
     button.disabled = false;
@@ -144,6 +119,8 @@ function paintConnection({ connected, online, offline } = {}) {
     connection.classList.remove('is-live');
     connection.classList.add('is-offline');
     connectionText.textContent = '未连接平台';
+    connection.title = '未连接平台';
+    connection.setAttribute('aria-label', '未连接平台');
     return;
   }
   connection.classList.add('is-live');
@@ -158,14 +135,24 @@ function paintConnection({ connected, online, offline } = {}) {
         ? ` · 窗口 ${online} 个在跑`
         : ' · 没有窗口在跑';
   connectionText.textContent = `已连接平台${windows}`;
+  // 窄屏会截断这行（只保留完整文案的可访问名与悬停提示）。
+  connection.title = connectionText.textContent;
+  connection.setAttribute('aria-label', connectionText.textContent);
 }
 
 paintConnection({ connected: Boolean(status?.connected) });
 
 let activeProject = null;
 let openingHost = null;
+let openingPromise = null;
+let openingContext = null;
+let openingMembers = [];
+let openingAdminCandidates = { ids: [], names: {} };
 let office = null;
 let officePending = null;
+let adminAgent = null;
+let adminAgentPromise = null;
+let pendingAdminHarness = ADMIN_IDENTITY;
 // 转接项目用的那一页（与办公室互斥：项目选了走哪条路，只有一个视图在跑）。
 let relayView = null;
 
@@ -234,42 +221,77 @@ async function submitFormalGoal(request, catalog) {
   };
 }
 
-openingHost = mountOpeningHost({
-  root: $('#aoOpening'),
-  reducedMotion: false,
-  catalog: openingCatalogFor(null),
-  members: [],
-  harnesses: adminCandidates.map((h) => ({ harness_id: h.harness_id, name: h.name })),
-  administratorIds,
-  onOpen() {},
-  onPreview() {},
-  onDispatch: submitFormalGoal,
-  onReady(run) {
-    // 把本次开工回执里的 task_id 记到项目上：办公室默认按项目过滤，
-    // 不同项目的任务不能串在一起。
-    if (activeProject && run.tasks?.length) {
-      const taskIds = [
-        ...new Set([
-          ...(activeProject.taskIds || []),
-          ...run.tasks.map((task) => task.task_id).filter(Boolean),
-        ]),
-      ];
-      activeProject.taskIds = taskIds;
-      projectWorkspace.updateProject(activeProject.id, { taskIds });
-    }
-    const receiptAdmin =
-      run?.confirmed_config?.admin?.kind === 'harness'
-        ? run.confirmed_config.admin.instance_id
-        : null;
-    openingHost.setAdminHarness?.(receiptAdmin || ADMIN_IDENTITY);
-    // 目标已经交出去了：这个项目从此"已开工"（旧壳里这一步叫进入场景）。
-    if (activeProject && activeProject.phase !== 'scene') {
-      activeProject.phase = 'scene';
-      document.body.dataset.projectPhase = 'scene';
-      projectWorkspace.updateProject(activeProject.id, { phase: 'scene' });
-    }
-  },
-});
+function syncOpeningProject(project) {
+  openingContext = project?.name || null;
+  openingMembers = Array.isArray(project?.members) ? [...project.members] : [];
+  if (!openingHost) return;
+  if (openingContext) openingHost.setProjectContext(openingContext);
+  openingHost.setProjectMembers(openingMembers);
+}
+
+// 开工向导 + 手机向导组件占首屏包近一半（约 67 KB 源码），但只有点「开工配置」
+// 或新建项目后才用得到；按需加载，首次点击时再下载。CSS 留在 main 静态导入里，
+// 保持 README 规定的级联顺序，不把样式顺序问题带进来。
+async function ensureOpeningHost() {
+  if (openingHost) return openingHost;
+  if (!openingPromise) {
+    openingPromise = (async () => {
+      await import('../contributions/office-opening-phone/office-opening-phone.js');
+      const { mountOpeningHost } = await import('./opening-host.js');
+      const host = mountOpeningHost({
+        root: $('#aoOpening'),
+        reducedMotion: false,
+        catalog: openingCatalogFor(openingContext ? { name: openingContext } : null),
+        members: openingMembers,
+        harnesses: adminCandidates.map((h) => ({ harness_id: h.harness_id, name: h.name })),
+        administratorIds,
+        onOpen() {},
+        onPreview() {},
+        onDispatch: submitFormalGoal,
+        onReady(run) {
+          // 把本次开工回执里的 task_id 记到项目上：办公室默认按项目过滤，
+          // 不同项目的任务不能串在一起。
+          if (activeProject && run.tasks?.length) {
+            const taskIds = [
+              ...new Set([
+                ...(activeProject.taskIds || []),
+                ...run.tasks.map((task) => task.task_id).filter(Boolean),
+              ]),
+            ];
+            activeProject.taskIds = taskIds;
+            projectWorkspace.updateProject(activeProject.id, { taskIds });
+          }
+          const receiptAdmin =
+            run?.confirmed_config?.admin?.kind === 'harness'
+              ? run.confirmed_config.admin.instance_id
+              : null;
+          openingHost?.setAdminHarness?.(receiptAdmin || ADMIN_IDENTITY);
+          // 目标已经交出去了：这个项目从此"已开工"（旧壳里这一步叫进入场景）。
+          if (activeProject && activeProject.phase !== 'scene') {
+            activeProject.phase = 'scene';
+            document.body.dataset.projectPhase = 'scene';
+            projectWorkspace.updateProject(activeProject.id, { phase: 'scene' });
+          }
+        },
+      });
+      openingHost = host;
+      host.hideWelcome();
+      if (openingContext) host.setProjectContext(openingContext);
+      host.setProjectMembers(openingMembers);
+      host.setProjectAdminCandidates(
+        openingAdminCandidates.ids,
+        openingAdminCandidates.names,
+      );
+      if (pendingAdminHarness) host.setAdminHarness?.(pendingAdminHarness);
+      return host;
+    })().catch((error) => {
+      openingPromise = null;
+      openingHost = null;
+      throw error;
+    });
+  }
+  return openingPromise;
+}
 
 // 向导候选：现读注册表 → 按规则重算实例表 → 再开。三个入口（顶栏、空项目里的
 // 「去写第一件事」、新建项目后自动打开）都必须走这里，否则又退回模块级快照。
@@ -285,22 +307,75 @@ function applyWizardCandidates() {
   const windows = wizardWindows().filter(
     (item) => !isInstanceWindow(item.harness_id) || isAdministratorHarness(item),
   );
+  openingAdminCandidates = {
+    ids: windows.map((item) => item.harness_id),
+    names: Object.fromEntries(windows.map((item) => [item.harness_id, item.name])),
+  };
   openingHost?.setProjectAdminCandidates?.(
-    windows.map((item) => item.harness_id),
-    Object.fromEntries(windows.map((item) => [item.harness_id, item.name])),
+    openingAdminCandidates.ids,
+    openingAdminCandidates.names,
   );
 }
 
 async function openWizard() {
-  await refreshRosterForWizard();
-  applyWizardCandidates();
-  openingHost.open();
+  const button = $('#aoStartBtn');
+  const label = button ? button.textContent : '';
+  if (button && !button.hidden) {
+    button.disabled = true;
+    button.textContent = '正在打开…';
+  }
+  try {
+    await refreshRosterForWizard();
+    applyWizardCandidates();
+    const host = await ensureOpeningHost();
+    if (openingContext) host.setProjectContext(openingContext);
+    host.setProjectMembers(openingMembers);
+    host.setProjectAdminCandidates(
+      openingAdminCandidates.ids,
+      openingAdminCandidates.names,
+    );
+    host.open();
+  } catch (error) {
+    console.error('[office] 开工配置加载失败', error);
+    window.alert('开工配置加载失败：请刷新页面后重试。');
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
 }
 
 // ---------------------------------------------------------------- 项目大厅
 
+// 转接视图同属低频页面：只有打开转接项目时才下载它的脚本与样式。
+async function mountRelayView(project) {
+  const el = $('#aoRelay');
+  el.replaceChildren();
+  const loading = document.createElement('p');
+  loading.className = 'ao-lobby-note';
+  loading.textContent = '正在打开发件箱…';
+  el.append(loading);
+  try {
+    const { mountRelayWorkspace } = await import('./relay-workspace.js');
+    if (activeProject !== project || activeProject?.mode !== 'relay') return;
+    relayView = mountRelayWorkspace({ root: el, project: () => activeProject });
+    loading.remove();
+  } catch (error) {
+    if (activeProject !== project || activeProject?.mode !== 'relay') return;
+    console.error('[office] 转接视图加载失败', error);
+    el.replaceChildren();
+    const note = document.createElement('p');
+    note.className = 'ao-lobby-note';
+    note.textContent = `转接视图加载失败：${String(error?.message || error)}。刷新页面后重试。`;
+    el.append(note);
+  }
+}
+
 const projectWorkspace = mountProjectWorkspace({
   root: $('#aoLobby'),
+  initialStatus: status,
+  prefetchedLobby: lobbyPrefetch,
   // 窗口的在线/离线是**平台上的事实**（不是一律 online）。
   members: memberCandidates.map((h) => ({
     id: h.harness_id,
@@ -313,8 +388,7 @@ const projectWorkspace = mountProjectWorkspace({
     // 转接项目：没有任务、没有方案、没有开工配置。走另一页（只讲"在不在跑 / 几条线 /
     // 哪封没投出去"），而不是把派单那套界面摆给一个不走派单的项目看。
     const relayProject = project && project.mode === 'relay';
-    openingHost?.setProjectContext(project.name);
-    openingHost?.setProjectMembers(project.members || []);
+    syncOpeningProject(project);
     $('#aoScope').textContent = project.name || '协作控制台';
     $('#aoLobby').hidden = true;
     $('#aoWorkspace').hidden = relayProject;
@@ -333,8 +407,14 @@ const projectWorkspace = mountProjectWorkspace({
     if (relayProject) {
       // 换项目时先把上一份转接视图收掉：它自己挂着 15 秒轮询，留着会一直读信箱。
       relayView?.destroy?.();
-      relayView = mountRelayWorkspace({ root: $('#aoRelay'), project: () => activeProject });
-    } else if (!office && !officePending) {
+      relayView = null;
+      void mountRelayView(project);
+    } else {
+      // 从转接项目切回派单项目时也要收掉信箱轮询，不能让它留在后台继续读。
+      relayView?.destroy?.();
+      relayView = null;
+      $('#aoRelay').replaceChildren();
+      if (!office && !officePending) {
       // 办公室主体只在进项目时挂载：懒加载，首屏包不带这 8000 行。
       officePending = import('./flat-office.js')
         .then(({ mountFlatOffice }) => {
@@ -346,13 +426,23 @@ const projectWorkspace = mountProjectWorkspace({
             onStart: () => void openWizard(),
             // 顶栏的状态（在线/离线）跟着每轮刷新变。
             onStatus: paintConnection,
-            // 中途加入一个新的窗口：写进项目成员，办公室那边已经通知管理员了。
+            // 中途加入/移出一个窗口：成员关系已由办公室先落盘，这里同步本地项目记录
+            // 与开工向导的人选，不能只改其中一处。
             onAddMember: (harnessId) => {
               if (!activeProject) return;
               const members = Array.from(new Set([...(activeProject.members || []), harnessId]));
               projectWorkspace.updateProject(activeProject.id, { members });
               activeProject = { ...activeProject, members };
-              openingHost?.setProjectMembers(members);
+              syncOpeningProject(activeProject);
+            },
+            onRemoveMember: (harnessId) => {
+              if (!activeProject) return;
+              const members = (activeProject.members || []).filter(
+                (id) => String(id) !== String(harnessId),
+              );
+              projectWorkspace.updateProject(activeProject.id, { members });
+              activeProject = { ...activeProject, members };
+              syncOpeningProject(activeProject);
             },
           });
         })
@@ -360,17 +450,18 @@ const projectWorkspace = mountProjectWorkspace({
           officePending = null;
           console.error('[office] 办公室视图加载失败，再进一次项目可重试', error);
         });
-    } else if (office) {
-      void office.refresh();
+      } else if (office) {
+        void office.refresh();
+      }
     }
     if (openAfterCreate && !relayProject) void openWizard();
   },
 });
 
-// 旧的"手机开机向导"入口：欢迎块里那两句（开工 / 先看看场景）属于小样，
-// 现在由顶栏的「开工配置」进入对话框。
-openingHost.hideWelcome();
 $('#aoStartBtn').addEventListener('click', () => void openWizard());
+const warmWizard = () => { void ensureOpeningHost().catch(() => {}); };
+$('#aoStartBtn').addEventListener('pointerenter', warmWizard, { once: true });
+$('#aoStartBtn').addEventListener('focus', warmWizard, { once: true });
 // 顶栏的「终端」：装 CLI 与登录都要用它（登录是交互式的，按钮面板替代不了，
 // 所以给的是一台真本机 shell，见 docs/notes/terminal-design.md）。
 // `sent` 记住这次页面停留里打过的命令：关掉再开，人还看得到自己点过什么。
@@ -395,9 +486,14 @@ $('#aoTerminalBtn').addEventListener('click', () => {
 $('#aoLobbyBtn').addEventListener('click', () => {
   $('#aoLobby').hidden = false;
   $('#aoWorkspace').hidden = true;
+  $('#aoRelay').hidden = true;
   $('#aoStartBtn').hidden = true;
   $('#aoScope').textContent = '协作控制台';
   document.body.dataset.projectPhase = 'lobby';
+  // 离开转接页就收掉它的 15 秒轮询；再次打开这个项目会重新挂载。
+  relayView?.destroy?.();
+  relayView = null;
+  $('#aoRelay').replaceChildren();
   projectWorkspace.showLobby();
 });
 
@@ -419,18 +515,43 @@ Object.defineProperty(window, 'officePreviewState', {
 });
 
 // 平台助手（巡检 + 上报）不是管理员：它只读。入口放在顶栏，不跟项目入口混。
-// 首屏不需要巡检面板：独立 chunk，异步加载完成即挂载（按钮晚一拍进顶栏）。
-let adminAgent = null;
-let pendingAdminHarness = ADMIN_IDENTITY;
-import('./admin-agent.js').then(({ mountAdminAgent }) => {
-  adminAgent = mountAdminAgent({
-    launchArea: $('#aoTopActions'),
-    phoneArea: null,
-    members: memberCandidates.map((h) => ({ harness_id: h.harness_id, name: h.name })),
-    bootstrap: true,
-    adminHarness: pendingAdminHarness,
+// 首屏只保留顶栏里的按钮占位（index.html），巡检面板的 41 KB chunk 在第一次
+// 悬停/聚焦/点击时才下载；这样既不拖慢首屏，按钮也不会在加载后把顶栏挤位移。
+function ensureAdminAgent() {
+  if (adminAgent) return Promise.resolve(adminAgent);
+  if (!adminAgentPromise) {
+    adminAgentPromise = import('./admin-agent.js')
+      .then(({ mountAdminAgent }) => {
+        adminAgent = mountAdminAgent({
+          launchArea: $('#aoTopActions'),
+          phoneArea: null,
+          buttonElement: $('#adminAgentBtn'),
+          members: memberCandidates.map((h) => ({ harness_id: h.harness_id, name: h.name })),
+          bootstrap: true,
+          adminHarness: pendingAdminHarness,
+        });
+        adminAgent?.setAdminHarness?.(pendingAdminHarness);
+        return adminAgent;
+      })
+      .catch((error) => {
+        adminAgentPromise = null;
+        throw error;
+      });
+  }
+  return adminAgentPromise;
+}
+const adminAgentBtn = $('#adminAgentBtn');
+if (adminAgentBtn) {
+  const warmAdminAgent = () => { void ensureAdminAgent().catch(() => {}); };
+  adminAgentBtn.addEventListener('pointerenter', warmAdminAgent, { once: true });
+  adminAgentBtn.addEventListener('focus', warmAdminAgent, { once: true });
+  adminAgentBtn.addEventListener('click', () => {
+    if (adminAgent) return; // 挂载后的监听器会打开面板
+    void ensureAdminAgent()
+      .then((agent) => agent.open())
+      .catch(() => window.alert('巡检与上报加载失败：刷新页面后重试。'));
   });
-});
+}
 
 // 平台没连上时，大厅里说清楚，别让人对着空界面猜。
 if (!status?.connected) {

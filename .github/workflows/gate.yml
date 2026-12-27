@@ -30,6 +30,19 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r backend/requirements-dev.txt
 
+      # ---- Repository gates ----
+      # These are part of the local gate (Makefile/scripts.sh) or the repository
+      # convention; CI must run the same checks or a failing file can merge green.
+      - name: Script ASCII and PowerShell syntax
+        shell: pwsh
+        run: '& ./checks-ascii.ps1'
+
+      - name: Spec and docs consistency
+        run: python tools/docstate/docstate.py
+
+      - name: Collaboration discipline
+        run: python tools/discipline/discipline.py
+
       # ---- Lint ----
       - name: ruff check
         working-directory: backend

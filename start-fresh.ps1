@@ -253,6 +253,17 @@ function Start-Window([string]$harnessId) {
     return 'worker started'
 }
 
+# Record the window as a member of this project's group. start-fresh creates the
+# project before any UI member selection, so without this the persisted roster
+# would stay empty and the window would look "not in this project" in the office.
+function Add-ProjectMember([string]$harnessId, [string]$token) {
+    $result = Post-Json -path "/api/v1/groups/$Group/members" -body @{ harness_id = $harnessId } -token $token
+    if ($result -and $result.__status -and $result.__status -ge 400 -and $result.__status -ne 409) {
+        return "member add failed: $($result.__error)"
+    }
+    return ''
+}
+
 # Was the office already running for a *different* group? Provisioning would
 # then start workers that never see this project's tasks, and the run would look
 # successful while nothing could be dispatched.
@@ -550,6 +561,8 @@ Assert-OfficeScope $Group
 foreach ($entry in $readyBases) {
     $problem = Register-Window $entry $operatorId $operatorToken
     if ($problem) { Write-Step "WARNING: window $($entry.Id): $problem"; continue }
+    $memberProblem = Add-ProjectMember $entry.Id $operatorToken
+    if ($memberProblem) { Write-Step "WARNING: window $($entry.Id): $memberProblem"; continue }
     $outcome = Start-Window $entry.Id
     Write-Step "window $($entry.Id): $outcome"
 }
@@ -559,6 +572,8 @@ function Find-NewWork {
     foreach ($entry in $ready) {
         $problem = Register-Window $entry $operatorId $operatorToken
         if ($problem) { Write-Host "[fresh] $((Get-Date).ToString('HH:mm:ss')) WARNING $($entry.Id): $problem"; continue }
+        $memberProblem = Add-ProjectMember $entry.Id $operatorToken
+        if ($memberProblem) { Write-Host "[fresh] $((Get-Date).ToString('HH:mm:ss')) WARNING $($entry.Id): $memberProblem"; continue }
         if (Test-Worker $entry.Id) { continue }
         $outcome = Start-Window $entry.Id
         Write-Host "[fresh] $((Get-Date).ToString('HH:mm:ss')) $($entry.Id): $outcome"

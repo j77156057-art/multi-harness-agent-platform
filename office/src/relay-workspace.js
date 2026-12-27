@@ -15,7 +15,6 @@
  *   · 不摆进度百分比，也不猜进度：转接没有进度可言，只有"投了/退回了"。
  *   · 长清单默认收起，标题上写明几条（展开才看得见的清单等于没写）。
  */
-import './relay-workspace.css';
 import { escapeHtml } from './html-escape.js';
 import { fullTime } from './time-format.js';
 
@@ -378,12 +377,16 @@ export function mountRelayWorkspace({ root, project }) {
   });
 
   void refresh();
-  const timer = setInterval(() => void refresh(), 15000);
+  // 后台标签页不轮询信箱；回到前台补一轮。
+  const onVisibilityChange = () => { if (!document.hidden) void refresh(); };
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 15000);
 
   return {
     refresh,
     destroy() {
       clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       wrap.remove();
     },
   };

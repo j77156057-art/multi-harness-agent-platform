@@ -27,7 +27,9 @@ export default defineConfig({
   preview: { host: '127.0.0.1', port: Number(process.env.OFFICE_PORT || 4174) },
   build: {
     target: 'esnext',
-    // 独立页面有三个：办公室本体、与管理员的私聊、各窗口说了什么。
-    rollupOptions: { input: { main: 'index.html', direct: 'direct.html', outputs: 'outputs.html' } },
+    // 独立页面有四个：办公室本体、与管理员的私聊、各窗口说了什么、运行观测。
+    rollupOptions: {
+      input: { main: 'index.html', direct: 'direct.html', outputs: 'outputs.html', observe: 'observe.html' },
+    },
   },
 });

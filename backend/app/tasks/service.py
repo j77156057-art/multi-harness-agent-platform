@@ -68,6 +68,22 @@ class InvalidInput(ValueError):
     """The request body itself is malformed."""
 
 
+#: 平台助手在登记表里的两个身份：``office-admin`` 是 AdminService 的模型通道身份，
+#: ``office-assistant`` 是真正登记/领活的 worker 身份（与 office/src/harness-roles.js
+#: 同一口径）。二者都不是项目成员，也不该出现在成员表里。
+_PLATFORM_ASSISTANT_HARNESS_IDS = frozenset({"office-admin", "office-assistant"})
+
+
+def _hidden_member_ids() -> set[str]:
+    """成员/项目读取时过滤掉的身份：平台助手 + 配置的管理员主体。
+
+    这些身份可能在任务历史里留过 owner/assigned/reviewer 记录（034/035 的回填也会
+    把它们带进来），但成员表只表达「执行成员」；管理员与平台助手由各自的入口管理。
+    """
+    configured = getattr(settings, "admin_subjects", frozenset())
+    return set(_PLATFORM_ASSISTANT_HARNESS_IDS) | {str(item) for item in configured}
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -374,6 +390,55 @@ class SchedulerService:
         with self.database.transaction() as conn:
             self._insert_project(conn, project_id=project_id, name=name, now=now)
         return {"project_id": project_id, "name": name, "created_at": now}
+
+    def add_group_member(
+        self, *, group_id: str, harness_id: str, role: str = "member", added_by: str | None = None
+    ) -> dict[str, object]:
+        """把一个窗口记成这个群的成员（幂等）。空项目也能有成员，换浏览器不丢。"""
+        harness = str(harness_id or "").strip()
+        if not harness or len(harness) > 120:
+            raise InvalidInput("harness_id must be a non-empty id (<= 120 chars)")
+        if role not in ("member", "admin"):
+            raise InvalidInput(f"unknown member role: {role}")
+        now = _now()
+        with self.database.transaction() as conn:
+            if (
+                conn.execute("SELECT 1 FROM groups WHERE group_id = ?", (group_id,)).fetchone()
+                is None
+            ):
+                raise NotFound(f"unknown group: {group_id}")
+            conn.execute(
+                "INSERT INTO group_members(group_id, harness_id, role, added_at, added_by)"
+                " VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(group_id, harness_id) DO UPDATE SET"
+                " role = excluded.role",
+                (group_id, harness, role, now, added_by),
+            )
+        return {"group_id": group_id, "harness_id": harness, "role": role, "added_at": now}
+
+    def remove_group_member(self, *, group_id: str, harness_id: str) -> dict[str, object]:
+        with self.database.transaction() as conn:
+            if (
+                conn.execute("SELECT 1 FROM groups WHERE group_id = ?", (group_id,)).fetchone()
+                is None
+            ):
+                raise NotFound(f"unknown group: {group_id}")
+            cursor = conn.execute(
+                "DELETE FROM group_members WHERE group_id = ? AND harness_id = ?",
+                (group_id, str(harness_id or "").strip()),
+            )
+        return {"group_id": group_id, "harness_id": harness_id, "removed": cursor.rowcount > 0}
+
+    def list_group_members(self, *, group_id: str) -> list[dict[str, object]]:
+        if self.database.read("SELECT 1 FROM groups WHERE group_id = ?", (group_id,)) == []:
+            raise NotFound(f"unknown group: {group_id}")
+        rows = self.database.read(
+            "SELECT group_id, harness_id, role, added_at, added_by FROM group_members"
+            " WHERE group_id = ? ORDER BY harness_id",
+            (group_id,),
+        )
+        hidden = _hidden_member_ids()
+        return [dict(row) for row in rows if str(row["harness_id"]) not in hidden]
 
     def create_group(self, *, group_id: str, project_id: str, name: str) -> dict[str, object]:
         now = _now()
@@ -2465,10 +2530,31 @@ class SchedulerService:
         limit: int = 100,
         viewer: str | None = None,
     ) -> list[dict]:
+        # 可见性必须在 SQL 里过滤，不能先 LIMIT 再在 Python 里筛：否则定向
+        # 消息会占掉页额，甚至一整页全被滤掉，`next_seq` 停在原地导致调用方
+        # 游标卡死。口径不变（R10 §19）：非 direct 对整群可见；direct 只见
+        # 发送方与收件方（viewer 为空则一条都看不到）。
+        if viewer:
+            visibility = (
+                " AND (NOT EXISTS (SELECT 1 FROM json_each(task_messages.refs)"
+                "                  WHERE value = ?)"
+                "      OR sender_id = ?"
+                "      OR EXISTS (SELECT 1 FROM message_deliveries d"
+                "                 WHERE d.message_id = task_messages.message_id"
+                "                   AND d.recipient_id = ?))"
+            )
+            visibility_args: tuple[object, ...] = (DIRECT_REF, viewer, viewer)
+        else:
+            visibility = (
+                " AND NOT EXISTS (SELECT 1 FROM json_each(task_messages.refs)"
+                "                 WHERE value = ?)"
+            )
+            visibility_args = (DIRECT_REF,)
         rows = self.database.read(
             "SELECT * FROM task_messages WHERE group_id = ? AND created_seq > ?"
-            " ORDER BY created_seq ASC LIMIT ?",
-            (group_id, since_seq, limit),
+            + visibility
+            + " ORDER BY created_seq ASC LIMIT ?",
+            (group_id, since_seq, *visibility_args, limit),
         )
         messages = [dict(row) for row in rows]
         messages = [m for m in messages if self._message_visible_to(m, viewer)]
@@ -3091,16 +3177,46 @@ class SchedulerService:
         默认不带：一个已经在回收站里的项目不该出现在"继续干活"的列表里。
         """
         columns = "project_id, name, created_at, trashed_at"
-        if include_trashed:
-            rows = self.database.read(
-                f"SELECT {columns} FROM projects ORDER BY created_at, project_id"
-            )
-        else:
-            rows = self.database.read(
+        rows = (
+            self.database.read(f"SELECT {columns} FROM projects ORDER BY created_at, project_id")
+            if include_trashed
+            else self.database.read(
                 f"SELECT {columns} FROM projects WHERE trashed_at IS NULL"
                 " ORDER BY created_at, project_id"
             )
-        return [dict(row) for row in rows]
+        )
+        # 项目大厅以这里为事实源：每个项目带上它自己的群 id 与持久化成员，
+        # 零任务的新项目也能被列出、被打开、成员不随浏览器缓存丢失。
+        group_rows = self.database.read(
+            "SELECT group_id, project_id FROM groups ORDER BY created_at, group_id"
+        )
+        groups_by_project: dict[str, list[str]] = {}
+        for row in group_rows:
+            groups_by_project.setdefault(str(row["project_id"]), []).append(str(row["group_id"]))
+        member_rows = self.database.read(
+            "SELECT group_id, harness_id FROM group_members ORDER BY harness_id"
+        )
+        hidden = _hidden_member_ids()
+        members_by_group: dict[str, list[str]] = {}
+        for row in member_rows:
+            harness_id = str(row["harness_id"])
+            if harness_id in hidden:
+                continue
+            members_by_group.setdefault(str(row["group_id"]), []).append(harness_id)
+        result: list[dict] = []
+        for row in rows:
+            item = dict(row)
+            group_ids = groups_by_project.get(str(item["project_id"]), [])
+            merged: list[str] = []
+            for group_id in group_ids:
+                for harness_id in members_by_group.get(group_id, []):
+                    if harness_id not in merged:
+                        merged.append(harness_id)
+            item["group_ids"] = group_ids
+            item["group_id"] = group_ids[0] if group_ids else None
+            item["members"] = sorted(merged)
+            result.append(item)
+        return result
 
     def rename_project(self, *, project_id: str, name: str) -> dict:
         """改名只改**给人看的那个名字**：id 不动，任务/群/事件/已合入的提交都不受影响。"""

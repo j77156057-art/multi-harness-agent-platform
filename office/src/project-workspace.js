@@ -6,7 +6,36 @@ import { probedAtLine, readInstallCache, writeInstallCache } from './install-cac
 import { formal } from './formal-api.js';
 import { escapeHtml } from './html-escape.js';
 import { fullTime, nowTime } from './time-format.js';
+import {
+  duplicateNameCounts,
+  findLocalProjectForPlatform,
+  localProjectPatchFromPlatform,
+  mergePlatformProjects,
+  projectLabelWithId,
+  visiblePlatformProjects,
+} from './project-matching.js';
 const clone = value => structuredClone(value);
+
+// 大厅首屏的只读请求可以在 shell 的 `/status` 还没回来时先发出去：
+// 它们与 `/status` 并行，不再等状态回来后再串行等 `/projects` / `/tasks`。
+// 失败时带上可读原因，由调用方按原来的错误口径显示；不把失败变成空列表。
+const lobbyResponse = (url, options = {}) =>
+  formal(url, { cache: 'no-store', ...options }).catch((error) => ({
+    ok: false,
+    status: 0,
+    prefetchError: String((error && error.message) || error),
+  }));
+
+export function prefetchLobbyData() {
+  return {
+    recoverable: Promise.all([
+      formal('/api/formal/projects?include_trashed=1', { cache: 'no-store' }).catch(() => null),
+      lobbyResponse('/api/formal/tasks?basic=1'),
+    ]),
+    repoRelay: lobbyResponse('/api/formal/relay/overview'),
+    installers: lobbyResponse('/api/formal/installers?probe_local=false'),
+  };
+}
 
 // 项目历史必须跨刷新保留。此前它只活在这个模块的数组里：刷新、换标签页或
 // 返回首页后项目就消失，看起来像平台把项目弄丢了。现在把项目元数据写进
@@ -68,14 +97,25 @@ function nextSequence(projects) {
   }, 0);
 }
 
-export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
+export function mountProjectWorkspace({ root, onOpenProject, members = [], initialStatus = null, prefetchedLobby = null }) {
   let projects = readStoredProjects();
   let sequence = nextSequence(projects);
   let activeId = readStoredActiveId();
+  let lobbyPrefetch = prefetchedLobby;
+  function takePrefetchedLobby(key) {
+    if (!lobbyPrefetch || !lobbyPrefetch[key]) return null;
+    const pending = lobbyPrefetch[key];
+    delete lobbyPrefetch[key];
+    return pending;
+  }
   // 回收站：移除了但还能找回的平台项目（7 天）。读不到就是空，不编。
   let trashed = [];
   let state_trashError = '';
   let platformError = '';
+  // 大厅首屏三段异步内容（本机历史/仓库项目、平台项目、工具清单）各自加载；
+  // 数据未到之前用与成品同高的占位，不先闪「还没有项目」再把页面推下去。
+  let projectDataLoaded = false;
+  let repoRelayLoaded = false;
   let formalStatusError = '';
   let repoRelayError = '';
   // 新项目建好后，哪些成员**没能在新项目的群里起起来**。起不起来的窗口领不到
@@ -224,28 +264,56 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
   let repoRelayProject = null;
   let repoRelayNote = '';
 
-  /**
-   * 平台上已有的项目：先读平台单独给的 `project_label`，读不到才回退到标题前缀。
-   *
-   * 以前归属只靠标题前缀「项目名 · 」，因为任务行上没有项目字段 —— 而那意味着
-   * 平台为了自己分堆在改人写的标题。现在归属有自己的字段；老的活还带着前缀，
-   * 所以两种都认，否则升级后旧任务会在大厅里突然"不属于任何项目"。
-   */
-  function platformProjectsFrom(tasks) {
-    const groups = new Map();
-    for (const task of tasks) {
-      const label = typeof task.project_label === 'string' ? task.project_label.trim() : '';
-      const title = typeof task.title === 'string' ? task.title : '';
-      const cut = title.indexOf(' · ');
-      const name = label || (cut > 0 ? title.slice(0, cut).trim() : '');
-      if (!name) continue;
-      if (!groups.has(name)) groups.set(name, { name, taskIds: [], count: 0, latest: 0 });
-      const group = groups.get(name);
-      group.count += 1;
-      if (task.task_id) group.taskIds.push(String(task.task_id));
-      group.latest = Math.max(group.latest, Number(task.state_changed_seq || 0));
+  let renderedPlatformSignature = null;
+  // 异步按钮在等待期间会被禁用（焦点会掉到 body）；先记住它原本的焦点键，
+  // 等数据回来重画列表时再按这个键把焦点送回原按钮（或它的合理落点）。
+  let pendingListFocusKey = '';
+
+  function captureListFocus(container) {
+    const active = document.activeElement;
+    if (!container || !active || !container.contains(active)) return null;
+    const key = active instanceof HTMLElement ? active.dataset.focusKey : '';
+    return key ? { key } : null;
+  }
+
+  function fallbackFocusKeys(key) {
+    const cut = key.lastIndexOf(':');
+    if (cut < 0) return [];
+    const owner = key.slice(0, cut);
+    const action = key.slice(cut + 1);
+    if (action === 'rename-input' || action === 'rename-cancel' || action === 'rename-submit') {
+      return [`${owner}:rename`];
     }
-    return [...groups.values()].sort((a, b) => b.latest - a.latest);
+    if (action === 'remove-cancel' || action.startsWith('remove-')) {
+      return [`${owner}:remove`, `${owner}:open`];
+    }
+    if (key.startsWith('trash:') && action === 'restore') {
+      return [`platform:${owner.slice('trash:'.length)}:open`];
+    }
+    return [];
+  }
+
+  function focusByKey(container, key) {
+    for (const node of container.querySelectorAll('[data-focus-key]')) {
+      if (node.dataset.focusKey === key) {
+        node.focus({ preventScroll: true });
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function restoreListFocus(snapshot, container) {
+    if (!snapshot || !snapshot.key) return;
+    const keys = [snapshot.key, ...fallbackFocusKeys(snapshot.key)];
+    for (const key of keys) {
+      if (focusByKey(container, key)) return;
+      if (container !== root && focusByKey(root, key)) return;
+    }
+    // 被聚焦的那一项已经不在了（移除、找回……）：把焦点交给最接近的可操作项。
+    root
+      .querySelector('.project-card-open, .project-platform-open, [data-new-project]')
+      ?.focus?.({ preventScroll: true });
   }
 
   function renderPlatformProjects() {
@@ -253,20 +321,51 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
     const list = root.querySelector('[data-platform-list]');
     const count = root.querySelector('[data-platform-count]');
     if (!section || !list) return;
-    if (!platformProjects.length) {
+    if (!projectDataLoaded) {
+      if (renderedPlatformSignature === 'loading') return;
+      renderedPlatformSignature = 'loading';
+      section.hidden = false;
+      count.textContent = '读取中…';
+      list.replaceChildren();
+      for (let index = 0; index < 2; index += 1) {
+        const row = document.createElement('div');
+        row.className = 'project-platform-item is-skeleton';
+        row.setAttribute('aria-hidden', 'true');
+        row.innerHTML = '<div class="project-platform-main"><span class="flat-skeleton"></span><span class="flat-skeleton"></span></div>';
+        list.append(row);
+      }
+      return;
+    }
+    // 已在项目历史里的同名项目不再重复列一遍：点开过的平台项目会从「平台上已有的项目」
+    // 移到「项目历史」，操作入口只有一个。
+    const visible = visiblePlatformProjects(platformProjects, projects);
+    const signature =
+      visible
+        .map((project) => `${project.project_id}:${project.name}:${project.count}`)
+        .join('\u0001') +
+      `|${visible.length}`;
+    if (signature === renderedPlatformSignature) return;
+    const focus = captureListFocus(list);
+    renderedPlatformSignature = signature;
+    if (!visible.length) {
       section.hidden = true;
+      count.textContent = '';
+      list.replaceChildren();
+      restoreListFocus(focus, list);
       return;
     }
     section.hidden = false;
-    count.textContent = `${platformProjects.length} 个`;
+    count.textContent = `${visible.length} 个`;
     list.replaceChildren();
-    for (const project of platformProjects) {
+    const nameCounts = duplicateNameCounts(visible);
+    for (const project of visible) {
       const row = document.createElement('article');
       row.className = 'project-platform-item';
       const title = document.createElement('div');
       title.className = 'project-platform-main';
       const name = document.createElement('strong');
-      name.textContent = project.name;
+      name.textContent = projectLabelWithId(project, nameCounts);
+      name.title = project.project_id || project.group_id || project.name;
       const meta = document.createElement('span');
       meta.textContent = `${project.count} 件事`;
       title.append(name, meta);
@@ -274,10 +373,13 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
       button.type = 'button';
       button.className = 'project-platform-open';
       button.textContent = '打开';
+      button.setAttribute('aria-label', `打开项目 ${projectLabelWithId(project, nameCounts)}`);
+      button.dataset.focusKey = `platform:${project.project_id || project.name}:open`;
       button.addEventListener('click', () => openPlatformProject(project));
       row.append(title, button);
       list.append(row);
     }
+    restoreListFocus(focus, list);
   }
 
   /**
@@ -309,9 +411,17 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
    * 打开平台上的一个项目：把它变成一个本机项目（这样下次还在历史里），然后进办公室。
    */
   function openPlatformProject(project) {
-    const existing = projects.find((item) => item.name === project.name);
+    const admin = actingAdministratorId(formalState);
+    // 平台返回了 members 数组（含空数组）就以它为准；只有字段缺失/不是数组的
+    // 旧接口才回退到原来的群口径。空数组成员的移除结果必须能覆盖本地旧记录。
+    const patch = localProjectPatchFromPlatform(project, admin, projectMemberIds());
+    // 优先按平台项目 id 匹配；只有没有平台 id 的旧本地记录才按名称回退。
+    const existing = findLocalProjectForPlatform(projects, project);
     if (existing) {
+      // 只保留这个平台项目自己的成员与任务：旧入口/同名项目的 taskIds 一律不合并。
+      Object.assign(existing, patch);
       activeId = existing.id;
+      persistProjects();
       persistActive();
       render();
       onOpenProject(clone(existing));
@@ -324,14 +434,9 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
       name: project.name,
       createdAt: nowTime(),
       // 平台上已经在做的事，不是"待开工"。
-      phase: 'scene',
       source: 'platform',
-      // 打开平台上已有的项目时，成员是**这个项目自己的**成员（本群真有活的
-      // 窗口），不是平台上登记的全部窗口。登记表是全局的（每个项目共用同一
-      // 批窗口），拿它当成员表，新项目一打开左栏就会冒出平台上的每一个窗口
-      //（2026-11-18）。
-      members: projectMemberIds(),
-      taskIds: project.taskIds,
+      // 平台上的 id、持久化成员（空数组也照实保留）、本项目自己的 taskIds。
+      ...patch,
     };
     projects.push(local);
     activeId = local.id;
@@ -343,13 +448,31 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
 
   async function loadRecoverableProject() {
     try {
-      const response = await formal('/api/formal/tasks', {cache: 'no-store'});
+      const pending = takePrefetchedLobby('recoverable');
+      const [projectsResponse, response] = pending
+        ? await pending
+        : await Promise.all([
+            // 有效项目与回收站共享一次请求，大厅启动时不再打两次 /projects。
+            formal('/api/formal/projects?include_trashed=1', {cache: 'no-store'}).catch(() => null),
+            // 大厅只需要任务归属与计数；basic=1 让网关跳过逐条验收/校验扇出。
+            formal('/api/formal/tasks?basic=1', {cache: 'no-store'}),
+          ]);
+      if (!response || response.prefetchError) {
+        throw new Error(`平台项目读取失败：${response?.prefetchError || '网络错误'}`);
+      }
       if (!response.ok) throw new Error(`平台项目读取失败（HTTP ${response.status}）`);
       const data = await response.json();
       platformError = '';
       const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
-      platformProjects = platformProjectsFrom(tasks);
-      renderPlatformProjects();
+      let platformRows = [];
+      if (projectsResponse && projectsResponse.ok) {
+        const projectsData = await projectsResponse.json().catch(() => ({}));
+        const allProjects = Array.isArray(projectsData?.projects) ? projectsData.projects : [];
+        platformRows = allProjects.filter((row) => row && !row.trashed_at);
+        trashed = allProjects.filter((row) => row && row.trashed_at);
+        state_trashError = '';
+      }
+      platformProjects = mergePlatformProjects(platformRows, tasks);
       if (projects.length) return;
       // 归属的两种写法都要认：新任务带 `project_label`（平台单独给的一格），
       // 升级前的任务只有标题前缀「项目名 · 」。只认前缀的话，新派下来的活
@@ -378,7 +501,8 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
       // 保留现有平台项目与恢复入口，只把最新读取失败说清楚。
       platformError = `平台项目读取失败：${String((error && error.message) || error)}；已保留当前列表`;
     } finally {
-      renderLobbyError();
+      projectDataLoaded = true;
+      render();
     }
   }
   void loadRecoverableProject();
@@ -387,9 +511,9 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
   void loadRepoRelayProject();
   // 名册要在大厅打开时就读一次：「已经有几个能干活的了」这句话依赖它。
   // 以前只有注册之后才刷新，所以大厅里从来没人看到过这句提示。
-  void loadFormalStatus();
-  // 回收站：一周内可找回的那几条。大厅一打开就读，人不必先去点"移除"才发现有东西在等。
-  void loadTrash();
+  // 首屏直接复用 shell 已取到的 /status，不再在大厅重复请求；独立挂载时再回退。
+  // 回收站也由 loadRecoverableProject 的同一次 /projects 结果拆分，不再多打一次。
+  void loadFormalStatus(initialStatus || undefined);
 
   // ---------------------------------------------------------- 本机可用的工具
   //
@@ -462,8 +586,12 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
       toolsSummary.textContent = '正在探测这台机器上的命令…';
     }
     try {
-      const response = await formal(`/api/formal/installers${probe ? '' : '?probe_local=false'}`, {cache: 'no-store'});
-      if (!response.ok) throw new Error(`读取安装清单失败（HTTP ${response.status}）`);
+      const pending = probe ? null : takePrefetchedLobby('installers');
+      const response = pending
+        ? await pending
+        : await formal(`/api/formal/installers${probe ? '' : '?probe_local=false'}`, {cache: 'no-store'});
+      if (response?.prefetchError) throw new Error(response.prefetchError);
+      if (!response || !response.ok) throw new Error(`读取安装清单失败（HTTP ${response?.status || 0}）`);
       const payload = await response.json();
       const at = probe ? writeInstallCache(payload) && readInstallCache()?.at : '';
       paintTools(payload, { at: at || '' });
@@ -589,13 +717,48 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
     hint.hidden = false;
   }
 
-  async function loadFormalStatus() {
+  function applyRegistrationState(state) {
+    if (!state?.project_id) {
+      projectScope.textContent = '正式项目范围暂不可用；本窗口仍可创建本地项目。';
+      return;
+    }
+    // 在任管理员和其它管理员窗口都不进成员名单；管理员由开工向导从全部外部窗口里挑（不预选）。
+    const admin = actingAdministratorId(state);
+    // 「注册同一 Harness 的新窗口」的基础 Harness 下拉原本只由 renderFormalRegistration 填，
+    // 而它只在大厅打开时跑一次异步请求；这次请求若先于填充返回（或失败后走 catch），下拉就
+    // 永远停在「读取正式注册表…/暂无正式注册 Harness」——本机明明有 10 个已注册窗口。
+    registerSources(state.harnesses || []);
+    // 只列**基座窗口**（CLI 本身）。同一个 CLI 再开一个身份（``codebuddy-member-1``、
+    // ``架构 · Arch``）是**自己加的**窗口 —— 它可以进项目，但它不该占满「选谁
+    // 当成员」这一栏（2026-11-18：那一栏列了 18 个窗口，全是加出来的）。
+    const online = (state.harnesses || [])
+      .filter(item => item.status === 'online' && !isInstanceWindow(item.harness_id))
+      .map(item => ({
+      id: item.harness_id, name: item.name || item.harness_id, role: '成员窗口', status: item.status,
+      // 没有平台凭据的窗口领不了任务：派给它的活会永远停在 ready。
+      credential_count: Number(item.credential_count ?? 1),
+    }));
+    const memberCandidates = online.filter(item =>
+      !isAdministratorHarness(item, admin) && !isPlatformAssistantHarness(item));
+    const actionable = memberCandidates.filter(item => item.credential_count > 0);
+    const idle = memberCandidates.filter(item => item.credential_count === 0);
+    // 不摆项目号/群号：那两个串是给机器看的，第一次用的人看到只会以为界面漏了东西。
+    projectScope.textContent = `正式平台登记了 ${actionable.length} 个可执行任务窗口`
+      + (idle.length ? `（另有 ${idle.length} 个窗口未配置凭据，无法接收任务）` : '') + '。';
+    renderMembers(dedupByName(actionable));
+  }
+
+  async function loadFormalStatus(preloaded) {
     try {
-      const response = await formal('/api/formal/status', {cache: 'no-store'});
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const state = await response.json();
+      let state = preloaded || null;
+      if (!state) {
+        const response = await formal('/api/formal/status', {cache: 'no-store'});
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        state = await response.json();
+      }
       formalStatusError = '';
       renderFormalRegistration(state);
+      applyRegistrationState(state);
       renderWorkerHint();
       renderLobbyError();
       return state;
@@ -694,34 +857,6 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
   }
 
   renderMembers(members);
-  formal('/api/formal/status', {cache: 'no-store'}).then(response => response.ok ? response.json() : null).then(state => {
-    renderFormalRegistration(state);
-    if (!state?.project_id) { projectScope.textContent = '正式项目范围暂不可用；本窗口仍可创建本地项目。'; return; }
-    // 在任管理员和其它管理员窗口都不进成员名单；管理员由开工向导从全部外部窗口里挑（不预选）。
-    const admin = actingAdministratorId(state);
-    // 「注册同一 Harness 的新窗口」的基础 Harness 下拉原本只由 renderFormalRegistration 填，
-    // 而它只在大厅打开时跑一次异步请求；这次请求若先于填充返回（或失败后走 catch），下拉就
-    // 永远停在「读取正式注册表…/暂无正式注册 Harness」——本机明明有 10 个已注册窗口。
-    registerSources(state.harnesses || []);
-    // 只列**基座窗口**（CLI 本身）。同一个 CLI 再开一个身份（``codebuddy-member-1``、
-    // ``架构 · Arch``）是**自己加的**窗口 —— 它可以进项目，但它不该占满「选谁
-    // 当成员」这一栏（2026-11-18：那一栏列了 18 个窗口，全是加出来的）。
-    const online = (state.harnesses || [])
-      .filter(item => item.status === 'online' && !isInstanceWindow(item.harness_id))
-      .map(item => ({
-      id: item.harness_id, name: item.name || item.harness_id, role: '成员窗口', status: item.status,
-      // 没有平台凭据的窗口领不了任务：派给它的活会永远停在 ready。
-      credential_count: Number(item.credential_count ?? 1),
-    }));
-    const memberCandidates = online.filter(item =>
-      !isAdministratorHarness(item, admin) && !isPlatformAssistantHarness(item));
-    const actionable = memberCandidates.filter(item => item.credential_count > 0);
-    const idle = memberCandidates.filter(item => item.credential_count === 0);
-    // 不摆项目号/群号：那两个串是给机器看的，第一次用的人看到只会以为界面漏了东西。
-    projectScope.textContent = `正式平台登记了 ${actionable.length} 个可执行任务窗口`
-      + (idle.length ? `（另有 ${idle.length} 个窗口未配置凭据，无法接收任务）` : '') + '。';
-    renderMembers(dedupByName(actionable));
-  }).catch(() => { projectScope.textContent = '正式项目范围暂不可用；本窗口仍可创建本地项目。'; });
 
   // 注册窗口只能挂在「已登记基座」下面：后端按 source_harness_id 复制能力与适配器。
   // 本窗口自己也算一份来源（同一适配器再开一个 instance_id），否则只有一份已注册窗口时
@@ -894,16 +1029,31 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
   });
 
   function render() {
+    const historyFocus =
+      captureListFocus(history) || (pendingListFocusKey ? { key: pendingListFocusKey } : null);
+    pendingListFocusKey = '';
     history.replaceChildren();
     const repoName = repoRelayProject && repoRelayProject.name ? repoRelayProject.name : '';
     const hasRepoCard = Boolean(repoName) && !projects.some(item => item.mode === 'relay' && item.name === repoName);
-    empty.hidden = projects.length > 0 || hasRepoCard;
-    if (!projects.length && !hasRepoCard) history.append(empty);
-    for (const project of projects) {
+    const localNameCounts = duplicateNameCounts(projects);
+    const historyLoading = !projectDataLoaded || !repoRelayLoaded;
+    empty.hidden = historyLoading || projects.length > 0 || hasRepoCard;
+    if (historyLoading) {
+      const skeleton = document.createElement('div');
+      skeleton.className = 'project-card project-card-skeleton';
+      skeleton.setAttribute('aria-hidden', 'true');
+      skeleton.innerHTML = '<div class="project-card-icon"><span class="flat-skeleton"></span></div><div class="project-card-main"><span class="flat-skeleton"></span><span class="flat-skeleton"></span></div><div class="project-card-side"><span class="flat-skeleton"></span></div>';
+      history.append(skeleton);
+    } else {
+      // 骨架阶段只画骨架：某一类数据先到（例如仓库转接项目先回来）时，
+      // 不能把真实卡片和骨架同时画出来，否则下一轮去掉骨架会让整页跳一下。
+      if (!projects.length && !hasRepoCard) history.append(empty);
+      for (const project of projects) {
       const card = document.createElement('article');
       card.className = 'project-card';
       card.dataset.projectId = project.id;
       card.dataset.active = project.id === activeId ? '1' : '0';
+      if (project.id === activeId) card.setAttribute('aria-current', 'true');
       const status = project.phase === 'scene' ? '已开工' : '待开工';
       const action = project.phase === 'scene' ? '进入办公室' : '去配置';
       card.innerHTML = `<div class="project-card-icon">${escapeHtml(project.index)}</div><div class="project-card-main"><strong></strong><span></span></div><div class="project-card-side"><span class="project-card-status ${escapeHtml(project.phase)}">${status}</span><div class="project-card-actions"><button type="button" class="project-card-open">${action}</button>${
@@ -911,11 +1061,14 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
           ? '<button type="button" class="project-card-rename" title="只改给人看的名字；任务、群、事件都不受影响">改名</button>'
           : ''
       }<button type="button" class="project-card-remove" title="移到回收站，一周内可以找回；到期后会连同平台上的任务一起删除（已合入的提交与事件记录保留）">移除</button></div></div>`;
-      card.querySelector('strong').textContent = project.name;
+      card.querySelector('strong').textContent = projectLabelWithId(project, localNameCounts);
       // 卡的副行只说"什么时候建的"：项目编号是给查问题的人看的，不该占着这一行
       // （完整的编号留在 title 里，鼠标悬上去能看到）。
       card.querySelector('.project-card-main span').textContent = `${project.createdAt.split(' ')[0]} 建`;
       card.querySelector('.project-card-main span').title = project.platformProjectId || project.id;
+      card.querySelector('.project-card-open').dataset.focusKey = `project:${project.id}:open`;
+      card.querySelector('.project-card-rename')?.setAttribute('data-focus-key', `project:${project.id}:rename`);
+      card.querySelector('.project-card-remove').dataset.focusKey = `project:${project.id}:remove`;
       card.querySelector('.project-card-open').addEventListener('click', () => {
         activeId = project.id;
         persistActive();
@@ -941,12 +1094,19 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
         : '按信箱打开';
       card.querySelector('.project-card-open').addEventListener('click', () => openRepoRelayProject());
       card.querySelector('.project-card-remove').addEventListener('click', () => askRemoveRepo(card));
+      card.querySelector('.project-card-open').dataset.focusKey = `repo:${repoName}:open`;
+      card.querySelector('.project-card-remove').dataset.focusKey = `repo:${repoName}:remove`;
       history.append(card);
+    }
     }
     const total = projects.length + (hasRepoCard ? 1 : 0);
     count.textContent = `${total} 个项目`;
     history.append(trashSection());
+    // 本地历史先重建好，再重画平台列表：平台列表变空/变少时，焦点兜底能落在
+    // 新的项目卡上，而不是即将被替换掉的旧节点上。
+    renderPlatformProjects();
     renderLobbyError();
+    restoreListFocus(historyFocus, history);
   }
 
   /**
@@ -981,6 +1141,7 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
       restore.textContent = '找回';
       restore.addEventListener('click', async () => {
         restore.disabled = true;
+        const focusKey = restore.dataset.focusKey || '';
         try {
           await platformProjectAction(item.project_id, 'restore');
         } catch (error) {
@@ -988,8 +1149,11 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
           restore.disabled = false;
           return;
         }
-        void loadTrash();
+        // 找回后重新读一次：项目立刻回到平台列表，回收站里也不再显示它。
+        pendingListFocusKey = focusKey;
+        await loadRecoverableProject();
       });
+      restore.dataset.focusKey = `trash:${item.project_id}:restore`;
       li.append(name, when, restore);
       list.append(li);
     }
@@ -1010,12 +1174,12 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
    *
    * id 由服务端随机生成 —— 界面不该决定 id，也不该拿名字当钥匙（同名项目可以有两个）。
    */
-  async function createPlatformProject(name) {
+  async function createPlatformProject(name, members = []) {
     const response = await formal('/api/formal/projects', {
       method: 'POST',
       cache: 'no-store',
       headers: { 'Content-Type': 'application/json', 'X-Office-Formal': '1' },
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, members }),
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
@@ -1049,20 +1213,6 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
   }
 
   /** 读回收站。读不到就当读不到 —— 不把"读失败"显示成"回收站是空的"。 */
-  async function loadTrash() {
-    try {
-      const response = await formal('/api/formal/projects?include_trashed=1', { cache: 'no-store' });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error?.message || `HTTP ${response.status}`);
-      trashed = (data.projects || []).filter((row) => row && row.trashed_at);
-      state_trashError = '';
-      render();
-    } catch (error) {
-      state_trashError = `回收站读取失败：${String((error && error.message) || error)}；已保留当前记录`;
-      render();
-    }
-  }
-
   /**
    * 「移除」：把项目从列表里去掉。**不删任何真东西** —— 平台上的任务还在，信箱里的信
    * 还在。所以这里问的是"去掉哪一层"，不是"要不要删"。
@@ -1095,11 +1245,18 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
          <button type="button" data-act="list-only">移出列表</button>
          <button type="button" data-act="cancel">取消</button>`;
     }
+    for (const button of box.querySelectorAll('button')) {
+      button.dataset.focusKey = `project:${project.id}:${
+        button.dataset.act === 'cancel' ? 'remove-cancel' : `remove-${button.dataset.act}`
+      }`;
+    }
     actions.replaceWith(box);
     box.querySelector('[data-act="cancel"]').addEventListener('click', () => render());
+    box.querySelector('[data-act="cancel"]')?.focus();
     box.querySelector('[data-act="list-only"]')?.addEventListener('click', () => removeLocalProject(project.id));
     box.querySelector('[data-act="trash"]')?.addEventListener('click', async () => {
       const button = box.querySelector('[data-act="trash"]');
+      const focusKey = button.dataset.focusKey || '';
       button.disabled = true;
       try {
         await platformProjectAction(project.platformProjectId, 'trash');
@@ -1108,8 +1265,9 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
         button.disabled = false;
         return;
       }
-      removeLocalProject(project.id);
-      void loadTrash();
+      pendingListFocusKey = focusKey;
+      removeLocalProject(project.id, { renderNow: false });
+      await loadRecoverableProject();
     });
     box.querySelector('[data-act="with-repo"]')?.addEventListener('click', async () => {
       try {
@@ -1136,6 +1294,9 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
     actions.replaceWith(box);
     const input = box.querySelector('[data-rename-input]');
     input.value = project.name;
+    input.dataset.focusKey = `project:${project.id}:rename-input`;
+    box.querySelector('[data-act="rename"]').dataset.focusKey = `project:${project.id}:rename-submit`;
+    box.querySelector('[data-act="cancel"]').dataset.focusKey = `project:${project.id}:rename-cancel`;
     input.focus();
     input.select();
     box.querySelector('[data-act="cancel"]').addEventListener('click', () => render());
@@ -1146,6 +1307,7 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
         return;
       }
       const button = box.querySelector('[data-act="rename"]');
+      const focusKey = button.dataset.focusKey || '';
       button.disabled = true;
       try {
         await platformProjectAction(project.platformProjectId, 'rename', { name });
@@ -1156,6 +1318,7 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
       }
       project.name = name;
       persistProjects();
+      pendingListFocusKey = focusKey;
       render();
     });
   }
@@ -1170,8 +1333,15 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
     box.innerHTML = `<p>这个项目只写在仓库里。清掉说明后它就再也不出现了；信箱里的信不会被删。</p>
       <button type="button" data-act="with-repo">清掉仓库说明</button>
       <button type="button" data-act="cancel">取消</button>`;
+    const repoName = repoRelayProject && repoRelayProject.name ? repoRelayProject.name : 'repo';
+    for (const button of box.querySelectorAll('button')) {
+      button.dataset.focusKey = `repo:${repoName}:${
+        button.dataset.act === 'cancel' ? 'remove-cancel' : `remove-${button.dataset.act}`
+      }`;
+    }
     actions.replaceWith(box);
     box.querySelector('[data-act="cancel"]').addEventListener('click', () => render());
+    box.querySelector('[data-act="cancel"]')?.focus();
     box.querySelector('[data-act="with-repo"]').addEventListener('click', async () => {
       try {
         await clearRepoRelayProject();
@@ -1181,14 +1351,14 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
     });
   }
 
-  function removeLocalProject(id) {
+  function removeLocalProject(id, { renderNow = true } = {}) {
     const index = projects.findIndex(item => item.id === id);
     if (index < 0) return;
     projects.splice(index, 1);
     if (activeId === id) activeId = projects.length ? projects[projects.length - 1].id : null;
     persistProjects();
     persistActive();
-    render();
+    if (renderNow) render();
   }
 
   async function clearRepoRelayProject() {
@@ -1246,15 +1416,18 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
   /** 读仓库里那个转接项目；失败保留旧入口，不把网络问题当成项目不存在。 */
   async function loadRepoRelayProject() {
     try {
-      const response = await formal('/api/formal/relay/overview', { cache: 'no-store' });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const pending = takePrefetchedLobby('repoRelay');
+      const response = pending ? await pending : await formal('/api/formal/relay/overview', { cache: 'no-store' });
+      if (response?.prefetchError) throw new Error(response.prefetchError);
+      if (!response || !response.ok) throw new Error(`HTTP ${response?.status || 0}`);
       const data = await response.json();
       repoRelayProject = data.project || null;
       repoRelayNote = data.project_note || '';
       repoRelayError = '';
-      render();
     } catch (error) {
       repoRelayError = `转接项目读取失败：${String((error && error.message) || error)}；已保留当前记录`;
+    } finally {
+      repoRelayLoaded = true;
       render();
     }
   }
@@ -1368,7 +1541,7 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
       // id 由服务端随机生成（名字只是标签，重名不冲突、改名不动 id）。
       // 建不到就当场说，不在本地造一个"看起来建好了"的假象。
       try {
-        const created = await createPlatformProject(name);
+        const created = await createPlatformProject(name, selectedMembers);
         platformId = String(created.project_id || '');
         platformGroup = String(created.group_id || '');
       } catch (error) {
@@ -1481,7 +1654,6 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [] }) {
       await Promise.allSettled([
         loadRecoverableProject(),
         loadFormalStatus(),
-        loadTrash(),
         loadRepoRelayProject(),
         loadTools({ probe: true }),
       ]);

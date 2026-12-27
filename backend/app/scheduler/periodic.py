@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from app.config import settings
+from app.data_lifecycle import prune_artifacts
 from app.db.connection import Database
 from app.scheduler.archive_report import archive_inventory_job
 from app.scheduler.probe_heartbeat import probe_heartbeat
@@ -52,6 +53,21 @@ def builtin_jobs() -> tuple[PeriodicJob, ...]:
                 name="archive_inventory",
                 every_seconds=settings.archive_report_seconds,
                 run=archive_inventory_job,
+            )
+        )
+    if settings.data_prune_seconds > 0:
+        jobs.append(
+            PeriodicJob(
+                name="data_lifecycle_prune",
+                every_seconds=settings.data_prune_seconds,
+                # 只清这个库自己所在的数据目录：测试/外部库的路径常常不在
+                # settings.data_dir 下，按 settings 去删会清到另一个实例的真实
+                # trace/live/key（和 archive_gc、purge 的同一条守卫）。
+                run=lambda database: prune_artifacts(
+                    database,
+                    data_dir=Path(database.path).resolve().parent,
+                    trace_keep_days=settings.assistant_trace_keep_days,
+                ),
             )
         )
     return tuple(jobs)

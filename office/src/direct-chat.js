@@ -9,6 +9,7 @@ import './direct-chat.css';
 import './moyu-theme.css?page';
 import { escapeHtml } from './html-escape.js';
 import { formalJson } from './formal-api.js';
+import { fetchMessagesSince } from './message-pages.js';
 
 const DIRECT_REF = 'direct';
 const $ = (selector) => document.querySelector(selector);
@@ -20,7 +21,7 @@ const api = (route, body_) =>
     body: JSON.stringify(body_),
   } : {});
 
-const state = { status: null, messages: [], error: null, sending: false };
+const state = { status: null, messages: [], messagesLoaded: false, messagesCursor: 0, error: null, sending: false };
 
 /** \u7ba1\u7406\u5458\u7a97\u53e3\uff08\u5e73\u53f0\u914d\u7f6e\u7684\u90a3\u4e2a\uff09\u3002 */
 function adminId() {
@@ -139,19 +140,54 @@ function render() {
 }
 
 async function refresh() {
+  const since = state.messagesLoaded ? Math.max(0, Number(state.messagesCursor) || 0) : 0;
   const [statusResult, messagesResult] = await Promise.allSettled([
     api('/status'),
-    api('/messages?since_seq=0&limit=500'),
+    fetchMessagesSince(
+      (start, limit) => api(`/messages?since_seq=${start}&limit=${limit}`),
+      { sinceSeq: since },
+    ),
   ]);
   const errors = [];
   if (statusResult.status === 'fulfilled') state.status = statusResult.value;
   else errors.push(`窗口状态读取失败：${statusResult.reason?.message || statusResult.reason}`);
-  if (messagesResult.status === 'fulfilled') state.messages = messagesResult.value.messages || [];
-  else errors.push(`消息读取失败：${messagesResult.reason?.message || messagesResult.reason}`);
+  if (messagesResult.status === 'fulfilled') {
+    const page = messagesResult.value;
+    const incoming = Array.isArray(page.messages) ? page.messages : [];
+    if (state.messagesLoaded && since > 0) {
+      // 旧测试替身可能忽略 since_seq 返回全量：只收 created_seq 更新的那一条。
+      const byId = new Map();
+      for (const message of state.messages) {
+        const key = String((message && (message.message_id || `seq:${message.created_seq}`)) || '');
+        if (key) byId.set(key, message);
+      }
+      for (const message of incoming) {
+        const seq = Number((message && message.created_seq) || 0);
+        if (seq && seq <= since) continue;
+        const key = String((message && message.message_id) || `seq:${seq}`);
+        if (key) byId.set(key, message);
+      }
+      state.messages = [...byId.values()].sort(
+        (a, b) => Number((a && a.created_seq) || 0) - Number((b && b.created_seq) || 0),
+      );
+    } else {
+      state.messages = incoming;
+    }
+    state.messagesCursor = Math.max(
+      Number(state.messagesCursor) || 0,
+      Number(page.nextSeq) || 0,
+      ...state.messages.map((message) => Number((message && message.created_seq) || 0)),
+    );
+    state.messagesLoaded = true;
+  } else {
+    errors.push(`消息读取失败：${messagesResult.reason?.message || messagesResult.reason}`);
+  }
   // 只有对应请求成功才更新该域；失败时保留最后成功数据，并把原因明确摆出。
   state.error = errors.join('；');
   render();
 }
 
 void refresh();
-setInterval(() => void refresh(), 15000);
+// 私聊窗口每 15 秒刷新一次；页面在后台时不刷，回到前台立刻补一轮。
+setInterval(() => { if (!document.hidden) void refresh(); }, 15000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) void refresh(); });

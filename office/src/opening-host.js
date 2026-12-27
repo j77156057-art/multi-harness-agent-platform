@@ -1,15 +1,7 @@
-// 开工目标的长度上限。向导组件与宿主校验共用同一个值：组件默认写死 40 字，
-// 真实目标在输入框里就会被静默截断。宿主通过 config.goalMaxLen 把它下发给组件，
-// 校验也用同一条规则，摘要与派单标题才能看到完整目标。
-export const OPENING_GOAL_MAX = 120;
-
-// 向导里显示的项目名只取项目本名；平台项目号单独放在边界说明里。
-// 以前把「（平台项目 N）」拼进项目名，派单标题会变成
-// 「重开-112（平台项目 112） · 修开工链路…」，读起来像另一个项目。
-export function openingProjectName(name) {
-  const value = String(name ?? '').trim();
-  return value || '未命名项目';
-}
+// 纯常量与项目名归一化放在 opening-meta.js：壳层首屏要用它们，但不需要为此
+// 下载整个向导。这里继续 re-export，旧的导入路径保持可用。
+import { OPENING_GOAL_MAX, openingProjectName } from './opening-meta.js';
+export { OPENING_GOAL_MAX, openingProjectName };
 function openingProjectScope(projectId) {
   return projectId ? `平台项目 ${projectId}` : '';
 }

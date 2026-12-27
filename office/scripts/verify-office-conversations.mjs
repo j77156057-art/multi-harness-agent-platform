@@ -82,6 +82,8 @@ const GOAL =
   '把这一轮的办公室改动收口：每一条都要说清是谁做的、做到哪一步、失败了为什么。'
   + '最后再补一句收尾的话，用来看清楚它到底有没有被截断。';
 
+// 成员表是“平台事实”：POST/DELETE /members 会改它，下一次 /status 读到的就是新名单。
+const statusMembers = [MEMBER, 'no-credential'];
 const responses = {
   '/status': {
     configured: true,
@@ -92,13 +94,14 @@ const responses = {
     admin: { configured: true, identity: ADMIN, error: null },
     // 本群任务真正提到过的窗口 = 本项目成员（网关那条规矩）。这里把那个
     // 没凭据的窗口也算进来：它是本项目的人，只是领不了活 —— 左栏要说清原因。
-    project_members: [MEMBER, 'no-credential'],
+    project_members: statusMembers,
     harnesses: [
       { harness_id: ADMIN, name: 'Codex · 管理员', status: 'online', registration_version: 'reg-001', provider: 'openai', credential_count: 1, capabilities: ['coding'], running_tasks: 1 },
       { harness_id: MEMBER, name: 'Codex CLI', status: 'online', registration_version: 'reg-001', provider: 'openai', credential_count: 1, capabilities: ['coding'], running_tasks: 1 },
       { harness_id: 'office-admin', name: '平台助手', status: 'online', registration_version: 'reg-001', provider: 'openai', credential_count: 1, capabilities: ['coding'], running_tasks: 0 },
       { harness_id: 'office-assistant', name: '平台助手 office-assistant', status: 'online', registration_version: 'reg-001', provider: 'pool', credential_count: 1, capabilities: ['coding'], running_tasks: 0 },
       { harness_id: 'other-window-admin', name: 'Qoder · 管理员', status: 'online', registration_version: 'reg-001', provider: 'qoder', credential_count: 1, capabilities: ['coding'], running_tasks: 0 },
+      { harness_id: 'joinable-window', name: 'Qoder · 新成员', status: 'online', registration_version: 'reg-001', provider: 'qoder', credential_count: 1, capabilities: ['coding'], running_tasks: 0 },
       { harness_id: 'no-credential', name: '没有凭据的窗口', status: 'online', registration_version: 'reg-001', provider: 'openai', credential_count: 0, capabilities: ['coding'], running_tasks: 0 },
     ],
     base_adapters: [],
@@ -133,6 +136,7 @@ const responses = {
       { harness_id: 'office-admin', provider: 'openai', adapter: 'codex', status: 'online', registration_version: 'reg-001', credential_count: 1, model: 'gpt-5', model_alias: null, model_source: 'cfg', degraded: false, last_probe_at: null, warnings: [], last_task_id: null, last_attempt_status: null, recovered: false, usable: true, reasons: [] },
       { harness_id: 'office-assistant', provider: 'pool', adapter: 'assistant', status: 'online', registration_version: 'reg-001', credential_count: 1, model: null, model_alias: null, model_source: 'cfg', degraded: false, last_probe_at: null, warnings: [], last_task_id: null, last_attempt_status: null, recovered: false, usable: false, reasons: [] },
       { harness_id: 'other-window-admin', provider: 'qoder', adapter: 'qoderclicn-print', status: 'online', registration_version: 'reg-001', credential_count: 1, model: 'qwen', model_alias: null, model_source: 'cfg', degraded: false, last_probe_at: null, warnings: [], last_task_id: null, last_attempt_status: null, recovered: false, usable: true, reasons: [] },
+      { harness_id: 'joinable-window', provider: 'qoder', adapter: 'qoderclicn-print', status: 'online', registration_version: 'reg-001', credential_count: 1, model: 'qwen', model_alias: null, model_source: 'cfg', degraded: false, last_probe_at: null, warnings: [], last_task_id: null, last_attempt_status: null, recovered: false, usable: true, reasons: [] },
       { harness_id: 'no-credential', provider: 'openai', adapter: 'codex', status: 'online', registration_version: 'reg-001', credential_count: 0, model: null, model_alias: null, model_source: 'not-readable', degraded: false, last_probe_at: null, warnings: [], last_task_id: null, last_attempt_status: null, recovered: false, usable: false, reasons: [{ code: 'no_credential', detail: 'no platform credential' }] },
     ],
   },
@@ -246,11 +250,20 @@ try {
   const posted = [];
   await context.route('**/api/formal/**', async route => {
     const pathname = new URL(route.request().url()).pathname.replace('/api/formal', '');
-    if (route.request().method() === 'POST') {
+    const method = route.request().method();
+    let body = null;
+    if (method !== 'GET') {
       const raw = route.request().postData() || '';
-      let body = null;
       try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
-      posted.push({ path: pathname, body });
+      posted.push({ method, path: pathname, body });
+    }
+    if (method === 'POST' && pathname === '/members' && body?.harness_id) {
+      if (!statusMembers.includes(body.harness_id)) statusMembers.push(body.harness_id);
+    }
+    if (method === 'DELETE' && pathname.startsWith('/members/')) {
+      const harnessId = decodeURIComponent(pathname.slice('/members/'.length));
+      const index = statusMembers.indexOf(harnessId);
+      if (index >= 0) statusMembers.splice(index, 1);
     }
     const payload = responses[pathname] ?? {};
     await route.fulfill({
@@ -603,22 +616,76 @@ try {
   const conn = await page.locator('#aoConn').innerText();
   console.log('状态栏:', conn);
   assert.ok(conn.includes('已连接平台'), '状态栏说平台连上了');
-  assert.ok(/窗口\s*6\s*个在跑/.test(conn), `状态栏给出窗口的在跑数，实际：${conn}`);
+  assert.ok(/窗口\s*7\s*个在跑/.test(conn), `状态栏给出窗口的在跑数，实际：${conn}`);
 
-  // 13. 中途加入新的窗口：窗口页给一个「加入这个项目」，加入后通知管理员。
-  const joinButton = page.locator('#aoWorkspace .flat-detail-actions button[data-act="add-member"]');
-  assert.equal(await joinButton.count(), 1, '没在这个项目里的窗口有「加入这个项目」');
+  // 13. 已有成员不重复显示「加入」；未加入的窗口从左栏折行点开，在列表里加入。
+  await page.locator('#aoWorkspace .flat-conv[data-harness="codex-window"]').click();
+  await page.waitForTimeout(500);
+  assert.equal(
+    await page.locator('#aoWorkspace .flat-detail-actions button[data-act="add-member"]').count(),
+    0,
+    '已经是本项目成员，不再显示「加入这个项目」',
+  );
+  assert.equal(
+    await page.locator('#aoWorkspace .flat-detail-actions button[data-act="remove-member"]').count(),
+    1,
+    '本项目成员有「移出项目」',
+  );
+  await page.locator('#aoWorkspace .flat-conv[data-act="open-outsiders"]').click();
+  const joinDialog = page.locator('#flatJoinWindows');
+  assert.equal(await joinDialog.isVisible(), true, '未加入的窗口列表能点开');
+  const joinButton = joinDialog.locator(
+    'button[data-act="join-window"][data-harness="joinable-window"]',
+  );
+  assert.equal(await joinButton.count(), 1, '未加入的在线普通窗口有「加入这个项目」');
   await joinButton.click();
   await page.waitForTimeout(1200);
+  const memberWrite = posted.find(
+    (item) =>
+      item.method === 'POST' &&
+      item.path === '/members' &&
+      item.body?.harness_id === 'joinable-window',
+  );
+  assert.ok(memberWrite, '加入时先写平台成员表');
   const told = posted.find(
     (item) => item.path === '/messages' && (item.body.refs || []).includes('add-member'),
   );
   assert.ok(told, '加入以后要通知管理员');
   assert.ok(
-    (told.body.refs || []).some((ref) => ref.startsWith('add-member-json:')),
+    (told.body.refs || []).some((ref) => ref === 'add-member-json:joinable-window'),
     '通知里带的是哪个窗口',
   );
-  assert.ok(await page.locator('#aoWorkspace .flat-note', { hasText: '已通知管理员' }).count() >= 1, '界面告诉人已经通知过了');
+  await page.locator('#aoWorkspace .flat-conv[data-harness="joinable-window"]').click();
+  await page.waitForTimeout(400);
+  assert.ok(
+    await page.locator('#aoWorkspace .flat-note', { hasText: '已通知管理员' }).count() >= 1,
+    '界面告诉人已经通知过了',
+  );
+  // 13b. 移出再恢复：写平台 DELETE，历史保留；移出后窗口页重新给出「加入这个项目」。
+  await page.locator('#aoWorkspace .flat-detail-actions button[data-act="remove-member"]').click();
+  await page.waitForTimeout(900);
+  assert.ok(
+    posted.find((item) => item.method === 'DELETE' && item.path === '/members/joinable-window'),
+    '移出时写平台成员表',
+  );
+  assert.equal(
+    await page.locator('#aoWorkspace .flat-conv[data-harness="joinable-window"]').count(),
+    0,
+    '移出后它不再是本项目成员会话',
+  );
+  assert.equal(
+    await page.locator('#aoWorkspace .flat-detail-actions button[data-act="add-member"]').count(),
+    1,
+    '移出后窗口页重新给出加入按钮',
+  );
+  const stored = await page.evaluate(() =>
+    JSON.parse(localStorage.getItem('agent-office.projects.v1') || '[]'),
+  );
+  assert.equal(
+    (stored[0]?.members || []).includes('joinable-window'),
+    false,
+    '成员关系同步从本机项目记录移除',
+  );
 
   // 14. 成员提「要改目标」的消息：群里一眼要看见（等群主拍板的事）。
   await page.locator('#aoWorkspace .flat-conv', { hasText: '项目群聊' }).first().click();

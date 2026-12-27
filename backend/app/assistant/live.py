@@ -52,9 +52,19 @@ def live_dir(data_dir: Path | str) -> Path:
     return Path(data_dir).resolve() / "assistant" / "live"
 
 
-def _path(data_dir: Path | str, group_id: str) -> Path:
+def live_path(data_dir: Path | str, group_id: str) -> Path:
+    """群里 live 文件的唯一命名映射。
+
+    ``group_id`` 允许任意字符，但文件名要跨平台安全：非字母数字（保留 ``-_.``）
+    的字符统一换成 ``_``。``data_lifecycle`` 的清理/归档也走这一个映射，别再
+    自己拼 ``f"{group_id}.json"`` —— 那样特殊群 ID 的文件永远对不上。
+    """
     safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(group_id))
     return live_dir(data_dir) / f"{safe}.json"
+
+
+#: 旧私有名字保留给已有调用方；新代码用 :func:`live_path`。
+_path = live_path
 
 
 def write_state(data_dir: Path | str, group_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -69,7 +79,7 @@ def write_state(data_dir: Path | str, group_id: str, payload: dict[str, Any]) ->
     record = dict(payload)
     record["group_id"] = group_id
     record["updated_at"] = time.time()
-    path = _path(data_dir, group_id)
+    path = live_path(data_dir, group_id)
     handle, temp_name = tempfile.mkstemp(dir=directory, suffix=".tmp")
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
@@ -91,7 +101,7 @@ def read_state(data_dir: Path | str, group_id: str) -> dict[str, Any] | None:
     rather than as "running": the office must not keep spinning forever on
     a marker nobody refreshed.
     """
-    path = _path(data_dir, group_id)
+    path = live_path(data_dir, group_id)
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError:
@@ -110,7 +120,7 @@ def read_state(data_dir: Path | str, group_id: str) -> dict[str, Any] | None:
 def clear_state(data_dir: Path | str, group_id: str) -> None:
     """Forget a group's live state (the run ended and said so)."""
     try:
-        _path(data_dir, group_id).unlink()
+        live_path(data_dir, group_id).unlink()
     except OSError:
         return
 
@@ -124,6 +134,7 @@ __all__ = [
     "STALE_AFTER_SECONDS",
     "clear_state",
     "live_dir",
+    "live_path",
     "read_state",
     "write_state",
 ]

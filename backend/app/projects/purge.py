@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from app.db.connection import Database
@@ -163,6 +164,9 @@ def purge_project(conn: Any, project_id: str) -> dict[str, int]:
 
     drop("task_dependencies", ("child_task_id", tasks), ("parent_task_id", tasks))
     drop("task_messages", *by_group, ("task_id", tasks))
+    # 持久化成员挂在群上（034 的外键没有级联）：不先删它，删 groups 会被
+    # FOREIGN KEY 整条挡回去，到期项目就永远清不掉。
+    drop("group_members", ("group_id", groups))
 
     # 3) 任务 → 方案与快照 → 群。`tasks` 在 `plan_snapshots` 之前：任务上挂着快照的外键。
     drop("tasks", *by_group, ("task_id", tasks))
@@ -218,6 +222,13 @@ def purge_due_projects_detailed(
     skipped: list[dict[str, Any]] = []
     for row in due:
         project_id = str(row["project_id"])
+        with database.connect() as pre:
+            group_ids = _column_values(
+                pre, "SELECT group_id FROM groups WHERE project_id = ?", (project_id,)
+            )
+            task_ids = _ids_in_groups(
+                pre, "SELECT task_id FROM tasks WHERE group_id IN ({marks})", group_ids
+            )
         with database.transaction() as conn:
             reason = _live_lease_reason(conn, project_id)
             if reason:
@@ -231,12 +242,40 @@ def purge_due_projects_detailed(
                 )
                 continue
             counts = purge_project(conn, project_id)
+        # 磁盘上的助手文件也显式处理：挪进 archives/purged-projects/<id>/ 留档，
+        # 不再无声留在 data/assistant 里（失败只记录，不回滚已经完成的数据库清理）。
+        #
+        # 只在「库就住在 data_dir 里」时才动磁盘文件：测试 / 外部库的数据库路径
+        # 不在 data_dir 下时，去动 settings.data_dir 只会删到别的实例的数据
+        # （和 archive_gc / archive_prune 同一条守卫）。
+        try:
+            from app.config import settings
+            from app.data_lifecycle import archive_project_artifacts
+
+            db_home = Path(database.path).resolve().parent
+            data_home = settings.data_dir.resolve()
+            if db_home == data_home:
+                artifact_manifest = archive_project_artifacts(
+                    settings.data_dir,
+                    project_id,
+                    group_ids,
+                    task_ids=task_ids,
+                )
+                artifact_error = None
+            else:
+                artifact_manifest = None
+                artifact_error = "skipped: data_dir is not this database's directory"
+        except Exception as exc:  # noqa: BLE001 - 文件留档失败不能把数据库清理说成失败
+            artifact_manifest = None
+            artifact_error = f"{type(exc).__name__}: {exc}"
         purged.append(
             {
                 "project_id": project_id,
                 "name": str(row["name"] or ""),
                 "trashed_at": str(row["trashed_at"] or ""),
                 "deleted": counts,
+                "artifacts": artifact_manifest,
+                "artifact_error": artifact_error,
             }
         )
     return purged, skipped

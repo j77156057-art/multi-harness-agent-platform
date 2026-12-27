@@ -99,7 +99,7 @@ python -m app.tools.rebuild --source data/state.db --snapshot \
 | 事件追踪 | append-only event store、全局 seq、checkpoint + reducer、`app.tools.rebuild` | 轨迹可回溯；任务聚合 15 张表可重建并逐列 diff，无法重建的表逐项列出具体缺口 |
 | 多 Harness 适配 | 注册表、统一 adapter protocol、CLI 输出解析 | 将不同 CLI 的差异限制在适配器边界 |
 | 运行期巡检 | runtime driver、sweeper、liveness/budget 检查 | 持续推进状态并发现卡住的执行 |
-| 可观察界面 | Agent Office + 本地预览网关 | 查看任务、成员、事件、输出和额度，不暴露内部凭据 |
+| 可观察界面 | Agent Office + 本地预览网关 + 运行观测 | 查看任务、成员、事件、输出和额度；运行观测页汇总 Token 趋势、阶段耗时、窗口协作表现与跨窗口时间线，不暴露内部凭据 |
 | 自建产品 | 目标 → 细化 → 传阅 → 派单 → 评审 → 合入 | 把一句话目标变成能运行、可验证的产品（见下节） |
 
 ## 一条完整的端到端路径
@@ -355,9 +355,9 @@ npm run verify
 .\start-formal.ps1
 ```
 
-`start-formal.ps1` 会先启动后端并确认 `/health` 返回 `auth_mode=enforce`，然后启动六个成员 worker 和 `codex-window-admin` 管理员 worker。默认正式群组为 `office-formal`，默认地址为 `http://127.0.0.1:8848`。另开窗口运行 `start-office.bat` 后，按 `office/README.md` 配置正式 Office 环境变量。
+`start-formal.ps1` 要求这些成员窗口和管理员窗口已经在平台登记（空白环境请直接用 `start-fresh.ps1`，它会登记所选 CLI 与平台助手）。脚本会先启动后端并确认 `/health` 返回 `auth_mode=enforce`，然后启动六个成员 worker 和 `codex-window-admin` 管理员 worker；若 `office-assistant` 已登记但缺少可用凭据，脚本会补签 `data\office-assistant.key` 并启动平台助手 worker，未登记则明确跳过。默认正式群组为 `office-formal`，默认地址为 `http://127.0.0.1:8848`。另开窗口运行 `start-office.bat` 后，按 `office/README.md` 配置正式 Office 环境变量。
 
-没有平台登记的令牌时，请使用上面的本地基础演示；不要把示例令牌或个人凭据提交到 GitHub。
+没有平台登记的令牌时，请使用上面的本地基础演示或 `start-fresh.ps1`；不要把示例令牌或个人凭据提交到 GitHub。
 
 ## 在一台新电脑上装齐 Harness CLI
 
@@ -574,6 +574,14 @@ python -m app.adapter.formal_worker --url http://127.0.0.1:8848 `
 
 正式平台连接通过环境变量配置，令牌只从本地文件读取，不写入 README、源码或 Git。未配置正式平台时，界面应显示未连接状态，不伪造任务数据。
 
+### 项目成员与长消息
+
+- 项目成员按群持久化在 `group_members`（迁移 034/035）：`GET/POST/DELETE /api/v1/groups/{group_id}/members` 维护，`GET /api/v1/projects` 直接带 `group_ids` / `group_id` / `members`。升级时会把任务执行人、被指派人和已登记的 harness 审查者回填为成员；平台助手与配置的管理员主体不作为普通成员返回。
+- Agent Office 大厅以平台 `/projects` 为事实源：空项目、换浏览器不会丢成员；新建项目时勾选的成员会写入平台，左栏「其它 N 个登记窗口未加入本项目」点开可以把已有窗口加入，成员窗口详情里可以「移出这个项目」，变更通过网关的 `POST/DELETE /api/formal/members` 落到当前 `X-Office-Group` 对应的群。移除成员只解除成员关系，不会自动停止正在跑的 worker。
+- 开工向导里选中的执行成员在提交目标时也会写入成员表；`start-fresh.ps1` 自动登记的窗口同样会记入当前项目。
+- 同名项目按 `project_id` 区分：本机历史优先按平台项目 id 匹配，只有没有平台 id 的旧本地记录才回退按名称；旧任务只在名称唯一时并入对应项目。
+- 群聊 / 私聊按 `since_seq` 游标分页（每页最多 500 条，返回 `messages / next_seq / has_more`）。Office、管理员/助手 worker、助手记忆与 `app.cli log` 都会翻页读完；定向消息可见性在 SQL 层过滤，不再占满页额导致游标卡死。手工调用时把返回的 `next_seq` 作为下一页 `since_seq`。
+
 ## 项目目录
 
 ```text
@@ -607,6 +615,31 @@ site/                 对外展示的静态单页站点（index.html + 录屏资
 - 面向生产的远程数据库、密钥托管和多副本部署
 
 这些集成不是本地零配置运行的前置条件。仓库不包含任何真实 token、API key 或私钥。
+
+这里把“运维旁路”和“数据生命周期”的口径也写明，避免把未启动的模块当成已生效：
+
+**运维旁路模块（外部 cron 可选工具，不随默认启动脚本拉起）**
+
+- `python -m app.liveness`、`python -m app.alerts`、`python -m app.exporter`、`python -m app.buzz` 都保留实现与测试，但 `start-*.ps1` 和 scheduler periodic 默认**不启动**它们；需要时由外部定时器 / cron 单独调用。核心巡检仍由 scheduler sweeps 与 `periodic` 内置任务承担。
+- 自动接管 `reclaim` / `take_over`（状态机与 `ClaimService` 中保留并有测试，`take_over` 现在也会写入记忆书粗账）目前**没有生产触发器**：租约过期实际走「先问人（awaiting_human），宽限期后转 stale，由人确认放行/改派」的路径；没有 sweep 或 HTTP 路由会自动打开接管窗口。如果后续要启用自动接管，需要在 scheduler 增加触发并在接口层暴露 `take_over`，同时同步修订 R10 §10 的说明。
+
+**数据生命周期**
+
+- 盘点 / 备份 / 清理统一走 `backend/app/data_lifecycle.py`，脚本入口：
+
+```powershell
+cd backend
+python scripts/data_lifecycle.py inventory
+python scripts/data_lifecycle.py backup
+python scripts/data_lifecycle.py prune --trace-days 30 --key-days 7
+```
+
+- 备份：用 SQLite 在线 backup API 导出 `state.db`，并复制 `data/archives/` 与 `data/assistant/` 到 `data/backups/<时间戳>/`，写 `manifest.json`。`*.key` 是凭据，可由 `python -m app.auth issue` 重签，默认不复制进备份。
+- 清理（scheduler periodic 的 `data_lifecycle_prune`，默认每天一次，`AP_DATA_PRUNE_SECONDS=0` 可关；只作用于当前 `state.db` 所在的数据目录，不会按 `AP_DATA_DIR` 去删另一处）：
+  - `data/assistant/trace/run-*.jsonl` 超过 `AP_ASSISTANT_TRACE_KEEP_DAYS`（默认 30 天）删除；
+  - `data/assistant/live/<group>.json` 对应群已不存在时删除；
+  - `data/*.key` 只删除「凭据表里完全查不到」或「已吊销且超过保留期」的孤儿文件，仍有效的凭据文件不动。
+- 回收站到期清理项目（`data_lifecycle_prune` 之外由 `sweep_project_trash` 触发）时，会连同该项目的群、成员记录、任务与尝试一起清掉；`assistant/trace` 中属于该项目群的 trace 与 `assistant/live/<group>.json` 会移到 `data/archives/purged-projects/<project_id>/` 留档并写 manifest；已合入的仓库分支与 `task_events` 仍保留为审计事实，未合入 worktree 由 worktree 回收 sweep 清理。
 
 ## 设计要点
 

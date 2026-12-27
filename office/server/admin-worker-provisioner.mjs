@@ -75,27 +75,29 @@ export function createAdminWorkerProvisioner({
     return token;
   }
 
-  /** 这个管理员 worker 现在是不是在为**这个群**跑着？ */
+  /** 这个管理员 worker 现在是不是在为**这个群**跑着？（精确匹配 id 与群） */
   async function runningFor(harnessId, group) {
+    const escape = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const harnessFlag = new RegExp(
+      `--admin-harness-id(?:\\s+|=)"?${escape(harnessId)}"?(?=\\s|$)`,
+    );
+    const groupFlag = new RegExp(`--group(?:\\s+|=)"?${escape(group)}"?(?=\\s|$)`);
+    const matches = (line) => harnessFlag.test(line) && groupFlag.test(line);
     if (process.platform !== 'win32') {
       try {
         const {stdout} = await execFileAsync(
           'pgrep',
-          ['-af', `--admin-harness-id ${harnessId}`],
+          ['-af', '--', '--admin-harness-id'],
           {timeout: 5000},
         );
-        return String(stdout)
-          .trim()
-          .split('\n')
-          .filter(Boolean)
-          .some((line) => line.includes(`--group ${group}`));
+        return String(stdout).split('\n').some(matches);
       } catch {
         return false;
       }
     }
     const script =
       "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | " +
-      `Where-Object { $_.CommandLine -like '*--admin-harness-id ${harnessId}*' } | ` +
+      "Where-Object { $_.CommandLine -like '*--admin-harness-id*' } | " +
       'ForEach-Object { $_.CommandLine }';
     try {
       const {stdout} = await execFileAsync(
@@ -103,11 +105,7 @@ export function createAdminWorkerProvisioner({
         ['-NoProfile', '-NonInteractive', '-Command', script],
         {timeout: 20000, windowsHide: true},
       );
-      return String(stdout)
-        .trim()
-        .split(/\r?\n/)
-        .filter(Boolean)
-        .some((line) => line.includes(`--group ${group}`));
+      return String(stdout).split(/\r?\n/).some(matches);
     } catch {
       return false;
     }
