@@ -550,6 +550,12 @@ export function buildTaskViews(tasks, events) {
     }
     const last = list[list.length - 1] || null;
     const updatedAt = task.updated_at || (last && last.created_at) || task.created_at || '';
+    const actorIds = [...new Set(
+      list
+        .filter((event) => event.actor_id && isHarnessActor(event))
+        .map((event) => normalizeAgentId(event.actor_id))
+        .filter(Boolean),
+    )];
     views.push({
       id: String(task.task_id),
       title: String(task.title || task.task_id),
@@ -561,6 +567,7 @@ export function buildTaskViews(tasks, events) {
       attention: isAttentionStatus(status),
       owner: normalizeAgentId(task.owner || ''),
       assigned: Array.isArray(task.assigned_harness_ids) ? task.assigned_harness_ids.map(normalizeAgentId).filter(Boolean) : [],
+      actorIds,
       attemptNo: num(task.attempt_no),
       steps,
       eventCount: list.length,
@@ -577,12 +584,37 @@ export function buildTaskViews(tasks, events) {
   return views;
 }
 
-export function filterTaskViews(views, filter) {
+export function filterTaskViews(views, filter, options = {}) {
   const list = Array.isArray(views) ? views : [];
-  if (filter === 'active') return list.filter((item) => item.bucket === 'active');
-  if (filter === 'done') return list.filter((item) => item.bucket === 'done');
-  if (filter === 'attention') return list.filter((item) => item.attention);
-  return list;
+  const agent = normalizeAgentId(options.agentId || '');
+  const query = String(options.query || '').trim().toLowerCase();
+  let scoped = list;
+  if (agent) {
+    scoped = scoped.filter((item) => {
+      const assigned = Array.isArray(item.assigned) ? item.assigned : [];
+      const actors = Array.isArray(item.actorIds) ? item.actorIds : [];
+      return item.owner === agent || assigned.includes(agent) || actors.includes(agent);
+    });
+  }
+  if (query) {
+    scoped = scoped.filter((item) => {
+      const haystack = [
+        item.id,
+        item.title,
+        item.projectLabel,
+        item.statusLabel,
+        item.owner,
+        ...(Array.isArray(item.assigned) ? item.assigned : []),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(query);
+    });
+  }
+  if (filter === 'active') return scoped.filter((item) => item.bucket === 'active');
+  if (filter === 'done') return scoped.filter((item) => item.bucket === 'done');
+  if (filter === 'attention') return scoped.filter((item) => item.attention);
+  return scoped;
 }
 
 /** 能力报表（提交 / 合入 / 返工 / 一次通过 / 领取耗时）归一化。 */
@@ -754,17 +786,23 @@ export function buildAgents({ status, roster, stats, usage, tasks, events } = {}
 }
 
 /** 协作网络：中心是管理员（没有就画成项目群），外圈是最活跃的窗口；连线来自事件交接。 */
-export function buildNetwork({ agents, events, tasks, adminId, projectName } = {}) {
+export function buildNetwork({ agents, events, tasks, adminId, projectName, focusAgentId = '' } = {}) {
   const list = Array.isArray(agents) ? agents : [];
   const workers = list.filter((agent) => agent.role !== 'assistant');
-  if (!workers.length) return { hasData: false, hub: null, nodes: [], edges: [], hiddenCount: 0, totalAgents: 0 };
+  const focusId = normalizeAgentId(focusAgentId || '');
+  if (!workers.length) return { hasData: false, hub: null, nodes: [], edges: [], hiddenCount: 0, totalAgents: 0, focusId: '' };
   const coordinator = workers.find((agent) => agent.id === normalizeAgentId(adminId)) || workers.find((agent) => agent.role === 'admin') || null;
   const hubId = coordinator ? coordinator.id : '__group__';
   const hub = coordinator
     ? { id: coordinator.id, name: coordinator.name, role: '管理员', tokens: coordinator.tokens, live: coordinator.live, liveKnown: coordinator.liveKnown, color: '#2B2621' }
     : { id: hubId, name: projectName || '项目群', role: '协作空间', tokens: workers.reduce((sum, agent) => sum + agent.tokens, 0), live: null, liveKnown: false, color: '#2B2621' };
   const outer = workers.filter((agent) => agent.id !== hubId);
-  const shown = outer.slice(0, 9);
+  const MAX_NODES = 9;
+  let shown = outer.slice(0, MAX_NODES);
+  if (focusId && focusId !== hubId) {
+    const focusIndex = outer.findIndex((agent) => agent.id === focusId);
+    if (focusIndex >= MAX_NODES) shown = [...outer.slice(0, MAX_NODES - 1), outer[focusIndex]];
+  }
   const nodes = shown.map((agent, index) => ({ ...agent, index }));
   const visible = new Map([[hubId, { ...hub, isHub: true }]]);
   for (const node of nodes) visible.set(node.id, { ...node, isHub: false });
@@ -807,23 +845,29 @@ export function buildNetwork({ agents, events, tasks, adminId, projectName } = {
     hiddenCount: Math.max(0, outer.length - nodes.length),
     totalAgents: workers.length,
     handoffTotal: transitions.length,
+    focusId: focusId === hubId || nodes.some((node) => node.id === focusId) ? focusId : '',
   };
 }
 
 /** 跨窗口时间线：只放 harness 事件；每条泳道是一个窗口，圆点落在动作发生的时刻。 */
-export function buildSwimlane({ agents, events, tasks } = {}) {
+export function buildSwimlane({ agents, events, tasks, focusAgentId = '' } = {}) {
   const agentMap = new Map((Array.isArray(agents) ? agents : []).map((agent) => [agent.id, agent]));
+  const focusId = normalizeAgentId(focusAgentId || '');
   const valid = (Array.isArray(events) ? events : [])
     .filter((event) => event && event.actor_id && event.aggregate_id && isHarnessActor(event) && parseTime(event.created_at) != null)
     .slice()
     .sort((a, b) => parseTime(a.created_at) - parseTime(b.created_at) || (Number(a.seq) || 0) - (Number(b.seq) || 0));
-  if (!valid.length) return { hasData: false, lanes: [], ticks: [], recent: [], hiddenCount: 0 };
+  if (!valid.length) return { hasData: false, filtered: Boolean(focusId), focusId, lanes: [], ticks: [], recent: [], hiddenCount: 0, eventCount: 0 };
   const titles = new Map();
   for (const task of Array.isArray(tasks) ? tasks : []) {
     if (task && task.task_id) titles.set(String(task.task_id), String(task.title || task.task_id));
   }
-  const scoped = valid.filter((event) => agentMap.has(normalizeAgentId(event.actor_id)));
-  if (!scoped.length) return { hasData: false, lanes: [], ticks: [], recent: [], hiddenCount: 0 };
+  const scopedAll = valid.filter((event) => agentMap.has(normalizeAgentId(event.actor_id)));
+  if (!scopedAll.length) return { hasData: false, filtered: Boolean(focusId), focusId, lanes: [], ticks: [], recent: [], hiddenCount: 0, eventCount: 0 };
+  const scoped = focusId
+    ? scopedAll.filter((event) => normalizeAgentId(event.actor_id) === focusId)
+    : scopedAll;
+  if (!scoped.length) return { hasData: false, filtered: Boolean(focusId), focusId, lanes: [], ticks: [], recent: [], hiddenCount: 0, eventCount: 0 };
   const limited = scoped.slice(-80);
   const times = limited.map((event) => parseTime(event.created_at));
   const minRaw = Math.min(...times);
@@ -897,5 +941,7 @@ export function buildSwimlane({ agents, events, tasks } = {}) {
     eventCount: limited.length,
     minAt,
     maxAt,
+    filtered: Boolean(focusId),
+    focusId,
   };
 }

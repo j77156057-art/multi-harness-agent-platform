@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from app.config import settings
-from app.data_lifecycle import prune_artifacts
+from app.data_lifecycle import backup_data, prune_artifacts
 from app.db.connection import Database
 from app.scheduler.archive_report import archive_inventory_job
 from app.scheduler.probe_heartbeat import probe_heartbeat
@@ -53,6 +53,18 @@ def builtin_jobs() -> tuple[PeriodicJob, ...]:
                 name="archive_inventory",
                 every_seconds=settings.archive_report_seconds,
                 run=archive_inventory_job,
+            )
+        )
+    if settings.data_backup_seconds > 0:
+        jobs.append(
+            PeriodicJob(
+                name="data_backup",
+                every_seconds=settings.data_backup_seconds,
+                run=lambda database: backup_data(
+                    database,
+                    data_dir=Path(database.path).resolve().parent,
+                    keep=settings.data_backup_keep,
+                ),
             )
         )
     if settings.data_prune_seconds > 0:

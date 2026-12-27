@@ -32,16 +32,19 @@ from pathlib import Path
 from typing import Any
 
 from app.db.connection import Database
+from app.lease.service import parse_iso
 
 #: 回收站保留几天。与界面上写的"还剩 N 天"同一个口径（`office/src/project-workspace.js`）。
 TRASH_RETAIN_DAYS = 7
 
 
+def _as_utc(moment: datetime | None) -> datetime:
+    value = moment or datetime.now(UTC)
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+
 def _cutoff(now: datetime | None) -> str:
-    moment = now or datetime.now(UTC)
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=UTC)
-    return (moment - timedelta(days=TRASH_RETAIN_DAYS)).isoformat()
+    return (_as_utc(now) - timedelta(days=TRASH_RETAIN_DAYS)).isoformat()
 
 
 def _placeholders(values: list[str]) -> str:
@@ -181,15 +184,16 @@ def purge_project(conn: Any, project_id: str) -> dict[str, int]:
     return {name: value for name, value in counts.items() if value}
 
 
-def _live_lease_reason(conn: Any, project_id: str) -> str:
-    """这个项目名下还有**没释放的租约**吗？有的话给出原因，没有就空串。
+def _active_work_reason(conn: Any, project_id: str, *, now: datetime) -> str:
+    """这个项目名下还有没有**在途载体**？有的话给出原因，没有就空串。
 
-    租约没释放 = 某个窗口**可能还在这个工作区里干活**。那不是"该清的垃圾"，
-    是还在进行中的活 —— 删了等于把人家脚底下的东西抽走。所以这时**不清**，
-    并把原因说出来。
+    除了没释放的租约，验收/评审/合入也各有自己的"还在干活"的证据，而且不都在
+    ``leases`` 表里：verify job 有 queued/running，review claim 在 ``reviews`` 且带
+    有效期，合入与发布有 ``merging`` 任务和 ``side_effect_intents``。这些载体没
+    结束时删项目，等于把别人脚底下的东西抽走 —— 跳过并把原因说清楚。
 
-    以前没有这道闸：清扫失败（外键、触发器）被 scheduler 吞成报告字段，界面
-    毫无异样，看着像"清过了"，其实一行没删（2026-11-19 真机复核）。
+    停在 ready / awaiting_review（无活跃 claim）等状态的任务不算载体：项目已经
+    进回收站 7 天，没有人在它们上面干活，按既有口径照常清掉。
     """
     groups = _column_values(conn, "SELECT group_id FROM groups WHERE project_id = ?", (project_id,))
     if not groups:
@@ -198,20 +202,65 @@ def _live_lease_reason(conn: Any, project_id: str) -> str:
     if not tasks:
         return ""
     marks = _placeholders(tasks)
+    params = tuple(tasks)
+
+    def task_ids(sql: str) -> set[str]:
+        return {str(row[0]) for row in conn.execute(sql.format(marks=marks), params)}
+
     count = conn.execute(
         "SELECT count(*) FROM leases WHERE released_at IS NULL AND task_id IN (" + marks + ")",
-        tuple(tasks),
+        params,
     ).fetchone()[0]
+    verifying = task_ids(
+        "SELECT task_id FROM tasks WHERE status = 'verifying' AND task_id IN ({marks})"
+    ) | task_ids(
+        "SELECT DISTINCT task_id FROM verify_jobs"
+        " WHERE status IN ('queued', 'running') AND task_id IN ({marks})"
+    )
+    reviewing: set[str] = set()
+    for row in conn.execute(
+        "SELECT task_id, lease_until FROM reviews WHERE status = 'claimed'"
+        " AND task_id IN (" + marks + ")",
+        params,
+    ):
+        lease_until = row["lease_until"]
+        if lease_until is None or not str(lease_until).strip():
+            # 没有截止时间的 claim 不能证明已经过期，按仍在评审处理。
+            reviewing.add(str(row["task_id"]))
+            continue
+        try:
+            if parse_iso(str(lease_until)) > now:
+                reviewing.add(str(row["task_id"]))
+        except ValueError:
+            # 截止时间损坏同样按在途处理：宁可晚清，不抽走评审脚下的东西。
+            reviewing.add(str(row["task_id"]))
+    merging = task_ids(
+        "SELECT task_id FROM tasks WHERE status = 'merging' AND task_id IN ({marks})"
+    ) | task_ids(
+        "SELECT DISTINCT task_id FROM side_effect_intents"
+        " WHERE status NOT IN ('done', 'failed', 'aborted') AND task_id IN ({marks})"
+    )
+
+    reasons: list[str] = []
     if count:
-        return f"这个项目名下还有 {count} 条没释放的租约（可能还有窗口在干活），所以没清扫"
-    return ""
+        reasons.append(f"{count} 条未释放的租约（可能还有窗口在干活）")
+    if verifying:
+        reasons.append(f"{len(verifying)} 条验收尚未结束的任务")
+    if reviewing:
+        reasons.append(f"{len(reviewing)} 条评审尚未结束的任务")
+    if merging:
+        reasons.append(f"{len(merging)} 条合入或发布尚未结束的任务")
+    if not reasons:
+        return ""
+    return "这个项目名下还有 " + "、".join(reasons) + "，所以没清扫"
 
 
 def purge_due_projects_detailed(
     database: Database, now: datetime | None = None
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """把满了保留期的项目一个个删掉，返回（删了什么，跳过了什么）。"""
-    cutoff = _cutoff(now)
+    moment = _as_utc(now)
+    cutoff = _cutoff(moment)
     due = database.read(
         "SELECT project_id, name, trashed_at FROM projects"
         " WHERE trashed_at IS NOT NULL AND trashed_at <= ?"
@@ -230,7 +279,7 @@ def purge_due_projects_detailed(
                 pre, "SELECT task_id FROM tasks WHERE group_id IN ({marks})", group_ids
             )
         with database.transaction() as conn:
-            reason = _live_lease_reason(conn, project_id)
+            reason = _active_work_reason(conn, project_id, now=moment)
             if reason:
                 skipped.append(
                     {

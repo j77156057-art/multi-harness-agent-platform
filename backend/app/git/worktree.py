@@ -29,6 +29,7 @@ from app.config import settings
 from app.db.connection import Database
 from app.git.branch import agent_branch
 from app.git.repo import CanonicalRepo, run_git
+from app.lease.service import active_development_leases
 
 
 class WorktreeError(RuntimeError):
@@ -218,6 +219,7 @@ def worktree_capacity(
     conn: sqlite3.Connection,
     *,
     now: datetime | None = None,
+    monotonic_now: float | None = None,
     limit: int | None = None,
     exclude_attempt_id: str | None = None,
 ) -> dict[str, object]:
@@ -229,7 +231,8 @@ def worktree_capacity(
     with ``WorktreeCapacityExceeded`` even though no attempt was running.
 
     The three exclusions requested by the 2026-11-05 fix:
-    * expired lease      -> ``l.lease_until > now``;
+    * expired lease      -> liveness under the R10 §13 double anchor (monotonic
+      within the same boot, wall clock for legacy / other-boot rows);
     * released lease     -> ``l.released_at IS NULL``;
     * recycled workspace -> no *archived* workspace may keep the slot.  A live
       lease on an attempt whose tree was already Archived is data drift; the
@@ -249,27 +252,39 @@ def worktree_capacity(
     ``earliest_available_at`` is the smallest live ``lease_until`` among the
     holders, so a queued task can say when a slot is expected back.
     """
-    moment = now or datetime.now(UTC)
-    stamp = moment.isoformat() if isinstance(moment, datetime) else str(moment)
     _reconcile_vanished_worktrees(conn)
-    rows = conn.execute(
-        "SELECT l.attempt_id AS attempt_id,"
-        "       MAX(l.owner) AS owner,"
-        "       MAX(l.lease_until) AS lease_until,"
-        "       MAX(w.path) AS path"
-        "  FROM leases l"
-        "  LEFT JOIN workspaces w"
-        "    ON w.attempt_id = l.attempt_id AND w.status = 'active'"
-        " WHERE l.kind = 'development'"
-        "   AND l.released_at IS NULL"
-        "   AND l.lease_until > ?"
-        "   AND (? IS NULL OR l.attempt_id <> ?)"
-        "   AND (w.workspace_id IS NOT NULL"
-        "        OR NOT EXISTS (SELECT 1 FROM workspaces x WHERE x.attempt_id = l.attempt_id))"
-        " GROUP BY l.attempt_id"
-        " ORDER BY MIN(l.lease_until)",
-        (stamp, exclude_attempt_id, exclude_attempt_id),
-    ).fetchall()
+    holders: dict[str, dict[str, object]] = {}
+    for lease_row in active_development_leases(conn, now=now, monotonic_now=monotonic_now):
+        attempt_id = str(lease_row["attempt_id"])
+        if exclude_attempt_id is not None and attempt_id == exclude_attempt_id:
+            continue
+        active_workspace = conn.execute(
+            "SELECT path FROM workspaces WHERE attempt_id = ? AND status = 'active'"
+            " ORDER BY rowid DESC LIMIT 1",
+            (attempt_id,),
+        ).fetchone()
+        if active_workspace is None:
+            has_any_workspace = conn.execute(
+                "SELECT 1 FROM workspaces WHERE attempt_id = ? LIMIT 1", (attempt_id,)
+            ).fetchone()
+            if has_any_workspace is not None:
+                # Archived-only workspaces are authoritative: the slot is gone.
+                continue
+            path = None
+        else:
+            path = str(active_workspace["path"])
+        current = holders.get(attempt_id)
+        if current is None or str(lease_row["lease_until"]) > str(current["lease_until"]):
+            holders[attempt_id] = {
+                "attempt_id": attempt_id,
+                "owner": lease_row["owner"],
+                "lease_until": lease_row["lease_until"],
+                "path": path,
+            }
+    rows = sorted(
+        holders.values(),
+        key=lambda row: (str(row["lease_until"]), str(row["attempt_id"])),
+    )
     cap = settings.concurrent_worktree if limit is None else limit
     active = len(rows)
     at_capacity = active >= cap

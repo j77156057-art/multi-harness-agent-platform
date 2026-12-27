@@ -145,6 +145,42 @@ def test_cli_issue_list_revoke(tmp_path, monkeypatch, capsys):
     assert "not in the registry" in refused["refused"]
 
 
+def test_rotate_revokes_the_subjects_active_tokens_in_one_transaction(tmp_path):
+    database = make_database(tmp_path)
+    register_harness(database, "h-rotate")
+    service = TokenService(database)
+    old = service.issue(subject_type="harness", subject_id="h-rotate", label="old")
+    other = service.issue(subject_type="human", subject_id="someone-else")
+
+    fresh = service.issue(subject_type="harness", subject_id="h-rotate", label="new", rotate=True)
+
+    assert service.verify(fresh).subject_id == "h-rotate"
+    assert service.verify(other).subject_id == "someone-else"
+    with pytest.raises(TokenInvalid, match="token_revoked"):
+        service.verify(old)
+    rows = database.read(
+        "SELECT revoked_at, revoked_reason FROM auth_tokens"
+        " WHERE subject_id = 'h-rotate' ORDER BY rowid"
+    )
+    assert rows[0]["revoked_at"] is not None and rows[0]["revoked_reason"] == "rotated"
+    assert rows[1]["revoked_at"] is None
+
+
+def test_cli_issue_rotate_revokes_previous_and_prints_the_new_token(tmp_path, monkeypatch, capsys):
+    database = make_database(tmp_path)
+    register_harness(database, "h-cli-rotate")
+    monkeypatch.setattr(settings, "db_path", database.path)
+    service = TokenService(database)
+    old = service.issue(subject_type="harness", subject_id="h-cli-rotate")
+
+    assert auth_cli.main(["issue", "--type", "harness", "--id", "h-cli-rotate", "--rotate"]) == 0
+    issued = json.loads(capsys.readouterr().out.strip())
+    assert issued["issued"]["rotated_previous"] is True
+    assert service.verify(issued["issued"]["token"]).subject_id == "h-cli-rotate"
+    with pytest.raises(TokenInvalid, match="token_revoked"):
+        service.verify(old)
+
+
 def test_revoke_fingerprint_revokes_exactly_the_one_it_names(tmp_path):
     """凭据明文已经不在手上时，指纹是唯一还能指认它的东西。"""
     database = make_database(tmp_path)

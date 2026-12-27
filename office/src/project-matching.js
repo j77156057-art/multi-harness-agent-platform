@@ -213,3 +213,117 @@ export function mergePlatformProjects(platformRows, tasks) {
   }
   return result.sort((a, b) => Number(b.latest || 0) - Number(a.latest || 0));
 }
+
+/**
+ * 平台项目集合（active + trashed）：本地历史对账的唯一依据。
+ *
+ * 只有明确的数组才能用于对账；不是数组、或含有认不出的行（非对象、没有非空
+ * `project_id`）时返回 null。调用方据此**保守地不做任何移除**——把畸形响应当成
+ * “平台没有项目”会误删本地入口。空数组是合法且明确的事实（平台当前没有项目）。
+ */
+export function platformProjectMembership(platformProjects) {
+  if (!Array.isArray(platformProjects)) return null;
+  const active = new Set();
+  const trashed = new Set();
+  for (const row of platformProjects) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+    const id = String(row.project_id ?? '').trim();
+    if (!id) return null;
+    if (row.trashed_at) trashed.add(id);
+    else active.add(id);
+  }
+  return { active, trashed };
+}
+
+/**
+ * 按平台列表算出本地历史里需要移除的候选（快照）。
+ *
+ * 只处理带非空 `platformProjectId` 的本地记录：无平台 ID 的旧记录、本地项目与
+ * 仓库转接项目永不因为平台对账被删。平台项目在回收站（trashed）或彻底不存在
+ * （missing）都算候选；active 里的保留。平台列表畸形时返回 null（未知，不是空）。
+ */
+export function localProjectReconcileTargets(localProjects, platformProjects) {
+  const membership = platformProjectMembership(platformProjects);
+  if (!membership) return null;
+  if (!Array.isArray(localProjects)) return [];
+  const targets = [];
+  for (const project of localProjects) {
+    if (!project || typeof project !== 'object') continue;
+    const id = typeof project.id === 'string' ? project.id : '';
+    const platformProjectId = String(project.platformProjectId ?? '').trim();
+    if (!id || !platformProjectId) continue;
+    if (membership.active.has(platformProjectId)) continue;
+    targets.push({
+      id,
+      platformProjectId,
+      reason: membership.trashed.has(platformProjectId) ? 'trashed' : 'missing',
+    });
+  }
+  return targets;
+}
+
+/**
+ * 用平台明确返回的 active + trashed 列表对账本地历史。
+ *
+ * 规则：
+ *  · `platformProjectId` 在 active 中 → 保留；只在 trashed 中或彻底不在 → 移除；
+ *  · 没有非空 `platformProjectId` 的本地记录/旧记录/转接项目 → 永远保留；
+ *  · 传入 `candidates`（确认前的候选快照）时，只移除当前仍然 `id` 与
+ *    `platformProjectId` 都与快照一致、且在新列表里仍不在 active 的记录：确认期间
+ *    新建或重新关联的记录不删；
+ *  · 被移除的记录若包含 `activeId`，把 `activeId` 清成 null；其余记录保持原顺序；
+ *  · 平台列表畸形（`platformProjectMembership` 为 null）时原样保留全部记录并返回
+ *    `valid: false`。
+ */
+export function reconcileLocalProjects(localProjects, platformProjects, options = {}) {
+  const list = Array.isArray(localProjects) ? localProjects : [];
+  const previousActiveId = options && options.activeId !== undefined ? options.activeId : null;
+  const membership = platformProjectMembership(platformProjects);
+  if (!membership) {
+    return {
+      projects: [...list],
+      removed: [],
+      removedIds: [],
+      activeId: previousActiveId ?? null,
+      changed: false,
+      valid: false,
+    };
+  }
+  let candidates = null;
+  if (options && Array.isArray(options.candidates)) {
+    candidates = new Set();
+    for (const item of options.candidates) {
+      if (!item || typeof item !== 'object') continue;
+      const id = typeof item.id === 'string' ? item.id : '';
+      const platformProjectId = String(item.platformProjectId ?? '').trim();
+      if (!id || !platformProjectId) continue;
+      candidates.add(`${id}\u0000${platformProjectId}`);
+    }
+  }
+  const remaining = [];
+  const removed = [];
+  for (const project of list) {
+    if (!project || typeof project !== 'object') {
+      remaining.push(project);
+      continue;
+    }
+    const id = typeof project.id === 'string' ? project.id : '';
+    const platformProjectId = String(project.platformProjectId ?? '').trim();
+    let shouldRemove = false;
+    if (id && platformProjectId && !membership.active.has(platformProjectId)) {
+      shouldRemove = candidates ? candidates.has(`${id}\u0000${platformProjectId}`) : true;
+    }
+    if (shouldRemove) removed.push(project);
+    else remaining.push(project);
+  }
+  const removedIds = removed.map((project) => project.id);
+  const activeCleared = previousActiveId != null && removedIds.includes(String(previousActiveId));
+  return {
+    projects: remaining,
+    removed,
+    removedIds,
+    activeId: activeCleared ? null : (previousActiveId ?? null),
+    changed: removed.length > 0 || activeCleared,
+    valid: true,
+  };
+}

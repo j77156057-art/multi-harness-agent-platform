@@ -2781,11 +2781,14 @@ def add_group_member(
     group_id: str,
     body: schemas.GroupMemberAdd,
     service: SchedulerDep,
-    _principal: _guard("group:create"),
+    principal: _guard("group:create"),
 ) -> dict[str, Any]:
     return {
         "member": service.add_group_member(
-            group_id=group_id, harness_id=body.harness_id, role=body.role
+            group_id=group_id,
+            harness_id=body.harness_id,
+            role=body.role,
+            added_by=None if principal is None else principal.subject_id,
         )
     }
 

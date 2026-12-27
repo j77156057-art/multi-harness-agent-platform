@@ -63,6 +63,14 @@ function fixtureData() {
     assigned_harness_ids: assigned, attempt_id: id + '.a1', attempt_no: id === 'T-104' ? 2 : 1, max_attempts: 3,
     created_at: at(minutes + 20), updated_at: at(minutes), state_changed_seq: 1,
   }));
+  for (let index = 0; index < 6; index += 1) {
+    const id = `T-${109 + index}`;
+    tasks.push({
+      task_id: id, title: `运行观测 · 待领取任务 ${index + 1}`, project_label: '观测演示', group_id: 'obs-group-1',
+      status: 'ready', owner: null, assigned_harness_ids: [], attempt_id: `${id}.a1`, attempt_no: 0, max_attempts: 3,
+      created_at: at(520 + index * 5), updated_at: at(480 + index * 5), state_changed_seq: 1,
+    });
+  }
   const events = [];
   let seq = 0;
   const add = (name, task, actor, actorType, minutesAgo, payload = {}) => {
@@ -163,8 +171,6 @@ function fixtureData() {
   };
   return { status, roster, tasks, events, stats, pool, empty };
 }
-const fixtures = fixtureData();
-
 function contrastReport() {
   const rgb = (value) => { const parts = value.match(/[\d.]+/g)?.map(Number); return parts?.length >= 3 ? [...parts.slice(0, 3), parts[3] ?? 1] : [0, 0, 0, 0]; };
   const over = (fg, bg) => [...fg.slice(0, 3).map((value, index) => value * fg[3] + bg[index] * (1 - fg[3])), 1];
@@ -197,6 +203,7 @@ function contrastReport() {
 }
 
 function makeRoute(page, mode) {
+  const fixtures = fixtureData();
   const calls = [];
   let failPool = false;
   page.on('request', (request) => {
@@ -205,12 +212,16 @@ function makeRoute(page, mode) {
   });
   page.route('**/api/formal/**', async (route) => {
     const pathname = new URL(route.request().url()).pathname.replace('/api/formal', '');
+    if (mode === 'broken') {
+      await route.fulfill({ status: 503, contentType: 'application/json; charset=utf-8', body: JSON.stringify({ error: { code: 'service_unavailable', message: '接口暂时不可用' } }) });
+      return;
+    }
     if (mode === 'empty') {
-      const map = { '/status': fixtures.empty.status, '/tasks': { tasks: [] }, '/events': { events: [], next_seq: 0, has_more: false }, '/stats': fixtures.empty.stats, '/roster': fixtures.empty.roster, '/pool': fixtures.empty.pool };
+      const map = { '/status': fixtures.empty.status, '/tasks': { tasks: [] }, '/events': { events: [], next_seq: 0, has_more: false }, '/stats': fixtures.empty.stats, '/roster': fixtures.empty.roster, '/pool/usage': { usage: fixtures.empty.pool.usage, timeline: fixtures.empty.pool.timeline } };
       await route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify(map[pathname] ?? {}) });
       return;
     }
-    if (pathname === '/pool' && failPool) {
+    if (pathname === '/pool/usage' && failPool) {
       await route.fulfill({ status: 503, contentType: 'application/json; charset=utf-8', body: JSON.stringify({ error: { code: 'pool_unavailable', message: '额度池暂不可用' } }) });
       return;
     }
@@ -220,11 +231,41 @@ function makeRoute(page, mode) {
       '/events': { events: fixtures.events, next_seq: fixtures.events.length, has_more: false },
       '/stats': fixtures.stats,
       '/roster': fixtures.roster,
-      '/pool': fixtures.pool,
+      '/pool/usage': { usage: fixtures.pool.usage, timeline: fixtures.pool.timeline },
     };
     await route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify(map[pathname] ?? {}) });
   });
-  return { calls, setFailPool: (value) => { failPool = value; } };
+  return { calls, setFailPool: (value) => { failPool = value; }, mutate: (fn) => fn(fixtures) };
+}
+
+async function refreshAndWait(page) {
+  const wait = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/formal/pool/usage' && response.status() === 200;
+  }, { timeout: 10000 });
+  await page.locator('[data-action="refresh"]').click();
+  await wait;
+  await page.waitForFunction(() => {
+    const button = document.querySelector('[data-action="refresh"]');
+    return button && !button.disabled && button.textContent === '刷新';
+  }, null, { timeout: 10000 });
+  await page.waitForFunction(() => !document.querySelector('.obs-skeleton'), null, { timeout: 10000 });
+}
+
+// Trigger the page's own refresh button without moving keyboard focus there:
+// needed when the assertion is that a summary/input keeps focus across refresh.
+async function refreshSilently(page) {
+  const wait = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/formal/pool/usage' && response.status() === 200;
+  }, { timeout: 10000 });
+  await page.evaluate(() => document.querySelector('[data-action="refresh"]')?.click());
+  await wait;
+  await page.waitForFunction(() => {
+    const button = document.querySelector('[data-action="refresh"]');
+    return button && !button.disabled && button.textContent === '刷新';
+  }, null, { timeout: 10000 });
+  await page.waitForFunction(() => !document.querySelector('.obs-skeleton'), null, { timeout: 10000 });
 }
 
 const shots = process.env.OBSERVE_SHOTS ? os.tmpdir() : '';
@@ -245,7 +286,7 @@ try {
   assert.equal(await page.locator('.obs-agent-row').count(), 4, 'four windows in the usage table');
   assert.equal(await page.locator('.obs-net-node').count(), 3, 'admin is the hub, three members around it');
   assert.equal(await page.locator('.obs-swim-row').count(), 4, 'four windows in the harness timeline');
-  assert.equal(await page.locator('.obs-task').count(), 8, 'eight tasks');
+  assert.equal(await page.locator('.obs-task').count(), 14, 'fourteen tasks');
   assert.equal(await page.locator('.obs-quality-row').count(), 4, 'four quality rows');
   assert.ok(await page.locator('.obs-donut').count() >= 1, 'stage time donut is rendered');
   assert.ok(await page.locator('.obs-net-edge').count() >= 2, 'handoff edges are drawn');
@@ -255,9 +296,29 @@ try {
   const hero = await page.locator('.obs-kpi.is-hero .obs-kpi-value').innerText();
   assert.match(hero, /[\d.]+[KMB]?/, 'token headline has a number');
 
-  // 初始只有六个只读 GET，没有写请求。
+  // 初始只有六个只读 GET，没有写请求；额度走轻量 /pool/usage。
   assert.equal(control.calls.length, 6, 'initial load asks exactly six read endpoints');
   assert.deepEqual([...new Set(control.calls.map((call) => call.method))], ['GET']);
+  const initialPaths = control.calls.map((call) => call.path);
+  assert.equal(initialPaths.includes('/api/formal/pool/usage'), true, 'observatory asks the lightweight pool usage endpoint');
+  assert.equal(initialPaths.includes('/api/formal/pool'), false, 'observatory must not call full /pool status');
+
+  // Agent 网络含可聚焦按钮：SVG 不能以 role=img 把子节点从无障碍树里吞掉。
+  assert.equal(await page.locator('.obs-network').getAttribute('role'), 'group', 'network SVG exposes its controls');
+  assert.ok(await page.getByRole('button', { name: /Codex · 管理员/ }).count() >= 1, 'network node is an accessible button');
+
+  // 逐小时明细：鼠标/触屏可展开，刷新替换趋势区后保持打开与键盘焦点。
+  assert.equal(await page.locator('.obs-trend-details').count(), 1, 'hourly details are available without hovering');
+  assert.equal(await page.locator('.obs-trend-table tbody tr').count(), 24, '24 hourly rows');
+  await page.locator('.obs-trend-details summary').click();
+  assert.equal(await page.locator('.obs-trend-details').evaluate((node) => node.open), true);
+  control.mutate((data) => {
+    const buckets = data.pool.timeline.buckets;
+    buckets[buckets.length - 1].requests += 1;
+  });
+  await refreshSilently(page);
+  assert.equal(await page.locator('.obs-trend-details').evaluate((node) => node.open), true, 'hourly details stay open after a refresh');
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.observeFocus), 'trend-details', 'focus stays on the hourly summary');
 
   // 时间范围切换，并且焦点留在切换按钮上。
   await page.locator('[data-action="range"][data-hours="6"]').click();
@@ -276,7 +337,170 @@ try {
   await page.locator('[data-action="task-filter"][data-filter="attention"]').click();
   await page.waitForFunction(() => document.querySelectorAll('.obs-task').length === 3);
   await page.locator('[data-action="task-filter"][data-filter="all"]').click();
-  await page.waitForFunction(() => document.querySelectorAll('.obs-task').length === 8);
+  await page.waitForFunction(() => document.querySelectorAll('.obs-task').length === 14);
+
+  // 无变化刷新：区域节点不重画，任务列表内部滚动保留。
+  await page.evaluate(() => {
+    const list = document.querySelector('.obs-task-list');
+    list.scrollTop = 80;
+    window.__taskScroll = list.scrollTop;
+    window.__obsNodes = {
+      taskList: list,
+      network: document.querySelector('[data-observe-region="network"]'),
+      agents: document.querySelector('[data-observe-region="agents"]'),
+    };
+  });
+  assert.ok(await page.evaluate(() => window.__taskScroll > 0), 'task list is scrollable for the scroll-preservation check');
+  await refreshAndWait(page);
+  const unchanged = await page.evaluate(() => {
+    const list = document.querySelector('.obs-task-list');
+    return {
+      taskListSame: window.__obsNodes.taskList === list,
+      networkSame: window.__obsNodes.network === document.querySelector('[data-observe-region="network"]'),
+      agentsSame: window.__obsNodes.agents === document.querySelector('[data-observe-region="agents"]'),
+      scrollTop: list ? list.scrollTop : -1,
+      saved: window.__taskScroll,
+    };
+  });
+  assert.equal(unchanged.taskListSame, true, 'unchanged refresh leaves the task list DOM intact');
+  assert.equal(unchanged.networkSame, true, 'unchanged refresh leaves the network DOM intact');
+  assert.equal(unchanged.agentsSame, true, 'unchanged refresh leaves the agents table DOM intact');
+  assert.equal(unchanged.scrollTop, unchanged.saved, 'unchanged refresh keeps task list scroll position');
+
+  // 数据变化时只替换受影响区域：改一条任务标题 → 任务区更新，网络区不动、任务滚动保留。
+  control.mutate((data) => {
+    // 改一条没有事件、没进网络的待领取任务：只有任务区依赖它的标题。
+    const changedTask = data.tasks.find((task) => task.task_id === 'T-109');
+    changedTask.title = '运行观测 · 待领取任务 1：已更新标题';
+  });
+  await page.evaluate(() => {
+    const list = document.querySelector('.obs-task-list');
+    list.scrollTop = 80;
+    window.__taskScroll = list.scrollTop;
+    window.__networkBefore = document.querySelector('[data-observe-region="network"]');
+  });
+  await refreshAndWait(page);
+  const changed = await page.evaluate(() => {
+    const list = document.querySelector('.obs-task-list');
+    return {
+      hasNewTitle: list ? list.innerText.includes('已更新标题') : false,
+      networkSame: window.__networkBefore === document.querySelector('[data-observe-region="network"]'),
+      scrollTop: list ? list.scrollTop : -1,
+      saved: window.__taskScroll,
+    };
+  });
+  assert.equal(changed.hasNewTitle, true, 'changed task data re-renders the task region');
+  assert.equal(changed.networkSame, true, 'unrelated network region is not replaced');
+  assert.equal(changed.scrollTop, changed.saved, 'task list scroll position survives an updated region');
+
+  // 聚焦中的任务筛选按钮在区域替换后保持焦点。
+  await page.locator('[data-action="task-filter"][data-filter="done"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('.obs-task').length === 2);
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.observeFocus), 'task:done');
+  await page.locator('[data-action="task-filter"][data-filter="all"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('.obs-task').length === 14);
+
+  // 暂停 / 继续自动刷新。
+  const autoButton = page.locator('[data-action="toggle-auto"]');
+  assert.equal(await autoButton.getAttribute('aria-pressed'), 'false');
+  await autoButton.click();
+  await page.waitForFunction(() => document.querySelector('[data-action="toggle-auto"]')?.getAttribute('aria-pressed') === 'true');
+  assert.equal((await autoButton.innerText()).trim(), '继续刷新');
+  assert.match(await page.locator('.obs-intro-note').innerText(), /自动刷新已暂停/);
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.observeFocus), 'auto');
+  await refreshAndWait(page);
+  assert.equal(await autoButton.getAttribute('aria-pressed'), 'true', 'manual refresh still works while auto refresh is paused');
+  await autoButton.click();
+  await page.waitForFunction(() => document.querySelector('[data-action="toggle-auto"]')?.getAttribute('aria-pressed') === 'false');
+  assert.match(await page.locator('.obs-intro-note').innerText(), /每 30 秒自动刷新/);
+
+  // 窗口联动：点网络节点 → 表格高亮、泳道筛选、任务筛选。
+  await page.locator('.obs-net-node[data-agent="claude-dev"] circle').first().click();
+  await page.waitForFunction(() => document.querySelectorAll('.obs-swim-row').length === 1);
+  assert.equal(await page.locator('[data-observe-region="agent-filter"] [data-agent="claude-dev"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('.obs-agent-row.is-selected').count(), 1);
+  assert.equal(await page.locator('.obs-net-node.is-selected').count(), 1);
+  assert.equal(await page.locator('.obs-net-node.is-dim').count(), 2);
+  assert.equal(await page.locator('.obs-net-hub.is-dim').count(), 1);
+  assert.match(await page.locator('.obs-swim-row').innerText(), /Claude/);
+  assert.equal(await page.locator('.obs-recent li').count(), 6);
+  const recentTexts = await page.locator('.obs-recent li').allInnerTexts();
+  assert.ok(recentTexts.every((line) => line.includes('Claude')), 'recent dynamics follow the selected window');
+  assert.equal(await page.locator('.obs-task').count(), 4, 'tasks are filtered to owner/assignee/harness participant');
+  assert.equal((await page.locator('[data-action="task-filter"][data-filter="active"] span').innerText()).trim(), '1');
+  assert.equal((await page.locator('[data-action="task-filter"][data-filter="done"] span').innerText()).trim(), '2');
+  assert.equal((await page.locator('[data-action="task-filter"][data-filter="attention"] span').innerText()).trim(), '1');
+
+  // 时间线圆点：键盘聚焦显示详情。
+  const firstMarker = page.locator('.obs-swim-scroll .obs-marker').first();
+  const markerTitle = (await firstMarker.getAttribute('title') || '').trim();
+  await firstMarker.focus();
+  await page.waitForFunction(() => document.querySelector('[data-marker-box]')?.textContent?.includes('Claude'));
+  assert.equal((await page.locator('[data-marker-box]').innerText()).trim(), markerTitle, 'focused marker shows full event detail');
+  assert.equal(await firstMarker.getAttribute('aria-pressed'), 'true');
+
+  // 清除联动 → 键盘选中另一个网络节点。
+  await page.locator('[data-observe-region="agent-filter"] [data-observe-focus="agent:all"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('.obs-swim-row').length === 4);
+  assert.equal(await page.locator('.obs-task').count(), 14);
+  await page.locator('.obs-net-node[data-agent="qoder-review"]').focus();
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelectorAll('.obs-swim-row').length === 1);
+  assert.match(await page.locator('.obs-swim-row').innerText(), /Qoder/);
+  assert.equal(await page.locator('.obs-task').count(), 4, 'qoder owns/reviewed/assigned tasks');
+  await page.locator('[data-observe-region="agent-filter"] [data-observe-focus="agent:all"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('.obs-swim-row').length === 4);
+
+  // 任务搜索：输入时焦点与选区不丢，只更新任务区。
+  const search = page.locator('[data-task-search]');
+  await search.click();
+  await search.pressSequentially('Token', { delay: 10 });
+  await page.waitForFunction(() => document.querySelectorAll('.obs-task').length === 1);
+  assert.match(await page.locator('.obs-task').innerText(), /接入 Token 时间线/);
+  const searchFocus = await page.evaluate(() => ({
+    active: document.activeElement?.matches?.('[data-task-search]') || false,
+    value: document.activeElement?.value || '',
+    start: document.activeElement?.selectionStart ?? -1,
+    end: document.activeElement?.selectionEnd ?? -1,
+  }));
+  assert.equal(searchFocus.active, true, 'search keeps focus after its region refreshes');
+  assert.equal(searchFocus.value, 'Token');
+  assert.equal(searchFocus.start, 5);
+  assert.equal(searchFocus.end, 5);
+  await page.locator('[data-observe-region="agent-filter"] [data-agent="qoder-review"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('.obs-task').length === 1);
+  assert.match(await page.locator('.obs-task').innerText(), /接入 Token 时间线/);
+  await search.fill('');
+  await page.waitForFunction(() => document.querySelectorAll('.obs-task').length === 4);
+  await page.locator('[data-observe-region="agent-filter"] [data-observe-focus="agent:all"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('.obs-task').length === 14);
+
+  // 中文输入法：组合期间不替换搜索框；compositionend 后再按最终文本筛选。
+  await page.evaluate(() => {
+    const input = document.querySelector('[data-task-search]');
+    window.__imeSearchNode = input;
+    input.focus();
+    input.value = '任务';
+    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '任务' }));
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, data: '任务', isComposing: true }));
+  });
+  await page.waitForTimeout(60);
+  assert.deepEqual(await page.evaluate(() => ({
+    sameNode: document.querySelector('[data-task-search]') === window.__imeSearchNode,
+    active: document.activeElement === window.__imeSearchNode,
+    tasks: document.querySelectorAll('.obs-task').length,
+  })), { sameNode: true, active: true, tasks: 14 }, 'IME composition leaves the search input and list in place');
+  await page.evaluate(() => {
+    const input = window.__imeSearchNode;
+    input.value = '任务一';
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, data: '任务一', isComposing: true }));
+    input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '任务一' }));
+  });
+  await page.waitForFunction(() => document.querySelectorAll('.obs-task').length === 1, null, { timeout: 5000 });
+  assert.match(await page.locator('.obs-task').innerText(), /任务一/);
+  assert.equal(await page.evaluate(() => document.activeElement?.value || ''), '任务一', 'focus and value survive the post-composition render');
+  await page.locator('[data-task-search]').fill('');
+  await page.waitForFunction(() => document.querySelectorAll('.obs-task').length === 14);
 
   // 局部失败：保留上一次用量，只报错，不把 Token 清零。
   control.setFailPool(true);
@@ -287,7 +511,7 @@ try {
   assert.equal(await page.locator('.obs-agent-row').count(), 4);
   control.setFailPool(false);
   await page.waitForFunction(() => !document.querySelector('[data-action="refresh"]')?.disabled, null, { timeout: 10000 });
-  await page.locator('[data-action="refresh"]').click();
+  await refreshAndWait(page);
   await page.waitForFunction(() => !document.querySelector('.obs-banner.is-error'), null, { timeout: 10000 });
   assert.equal(await page.locator('.obs-kpi.is-hero .obs-kpi-value').innerText(), hero);
   assert.ok(control.calls.every((call) => call.method === 'GET'), 'page never issues write requests');
@@ -318,14 +542,44 @@ try {
   const mobileContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const mobile = await mobileContext.newPage();
   mobile.on('pageerror', (error) => errors.push(error.message));
-  makeRoute(mobile, 'full');
+  const mobileControl = makeRoute(mobile, 'full');
   await mobile.goto(`${base}/observe.html`, { waitUntil: 'domcontentloaded' });
   await mobile.waitForSelector('.obs-agent-row', { timeout: 20000 });
   await mobile.waitForFunction(() => !document.querySelector('.obs-skeleton'), null, { timeout: 15000 });
   assert.equal(await mobile.locator('.obs-kpi').count(), 6);
   assert.ok(await mobile.locator('.obs-marker').count() > 3, 'timeline markers are rendered on mobile');
   assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false, 'mobile page has no horizontal overflow');
-  assert.equal(await mobile.locator('.obs-task').count(), 8);
+  assert.equal(await mobile.locator('.obs-task').count(), 14);
+  assert.equal(await mobile.locator('.obs-network-mobile').isVisible(), true, 'mobile uses the network list layout');
+  assert.equal(await mobile.locator('.obs-network-scroll').isVisible(), false, 'mobile hides the horizontal network canvas');
+  assert.equal(await mobile.locator('.obs-swim-mobile').isVisible(), true, 'mobile uses the collapsible swimlane list');
+  assert.equal(await mobile.locator('.obs-swim-scroll').isVisible(), false, 'mobile hides the horizontal swimlane');
+  assert.ok(await mobile.locator('.obs-swim-event').count() > 3, 'mobile event list is rendered');
+  const mobileEvent = mobile.locator('.obs-swim-event').first();
+  await mobileEvent.focus();
+  await mobile.waitForFunction(() => document.querySelector('[data-marker-box]')?.textContent?.includes('Claude'));
+  assert.equal(await mobileEvent.getAttribute('aria-pressed'), 'true');
+  // 手机端时间线展开态 + 焦点在刷新（泳道 HTML 真的变化）后保持。
+  const laneKey = await mobile.locator('.obs-swim-mobile-lane').nth(1).getAttribute('data-observe-details');
+  const laneSummary = mobile.locator(`.obs-swim-mobile-lane[data-observe-details="${laneKey}"] summary`);
+  await laneSummary.click();
+  await mobile.waitForFunction((key) => {
+    const node = [...document.querySelectorAll('.obs-swim-mobile-lane')].find((item) => item.dataset.observeDetails === key);
+    return Boolean(node?.open);
+  }, laneKey);
+  mobileControl.mutate((data) => {
+    const event = data.events.find((item) => item.event_name === 'review.claim' && item.actor_id === 'qoder-review');
+    event.event_name = 'approve';
+  });
+  await refreshSilently(mobile);
+  assert.deepEqual(await mobile.evaluate((key) => {
+    const node = [...document.querySelectorAll('.obs-swim-mobile-lane')].find((item) => item.dataset.observeDetails === key);
+    return {
+      open: Boolean(node?.open),
+      focus: document.activeElement?.dataset?.observeFocus || '',
+      key: node?.querySelector('summary')?.dataset?.observeFocus || '',
+    };
+  }, laneKey), { open: true, focus: laneKey, key: laneKey }, 'expanded mobile lane and its focus survive a refresh');
   await mobile.locator('[data-action="task-filter"][data-filter="active"]').scrollIntoViewIfNeeded();
   await mobile.locator('[data-action="task-filter"][data-filter="active"]').click();
   await mobile.waitForFunction(() => document.querySelectorAll('.obs-task').length === 3);
@@ -335,6 +589,12 @@ try {
   if (shots) {
     await mobile.evaluate(() => window.scrollTo(0, 0));
     await mobile.screenshot({ path: path.join(shots, 'office-observe-mobile.png') });
+    await mobile.evaluate(() => {
+      document.querySelector('.obs-network-mobile')?.closest('.obs-card')?.scrollIntoView({ block: 'start' });
+      window.scrollBy(0, -72);
+    });
+    await mobile.waitForTimeout(120);
+    await mobile.screenshot({ path: path.join(shots, 'office-observe-mobile-collab.png') });
   }
   await mobileContext.close();
 
@@ -355,6 +615,24 @@ try {
   assert.equal(await emptyPage.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false, 'empty state has no overflow');
   if (shots) await emptyPage.screenshot({ path: path.join(shots, 'office-observe-empty.png'), fullPage: true });
   await emptyContext.close();
+
+  // 首次读取就失败：不能显示成 0 / “还没有记录”，也不能假装保留了上一份数据。
+  const brokenContext = await browser.newContext({ viewport: { width: 1280, height: 1000 } });
+  const brokenPage = await brokenContext.newPage();
+  brokenPage.on('pageerror', (error) => errors.push(error.message));
+  makeRoute(brokenPage, 'broken');
+  await brokenPage.goto(`${base}/observe.html`, { waitUntil: 'domcontentloaded' });
+  await brokenPage.waitForFunction(() => !document.querySelector('.obs-skeleton') && document.querySelector('.obs-banner.is-error') && !document.querySelector('[data-action="refresh"]')?.disabled, null, { timeout: 15000 });
+  const brokenText = await brokenPage.locator('#observeApp').innerText();
+  assert.match(brokenText, /还没有成功读到过/);
+  assert.equal(await brokenPage.locator('.obs-kpi.is-hero .obs-kpi-value').innerText(), '—', 'unknown usage is not shown as zero');
+  assert.match(brokenText, /用量没读到/);
+  assert.match(brokenText, /任务列表没读到/);
+  assert.match(brokenText, /harness 事件没读到/);
+  assert.doesNotMatch(brokenText, /还没有调用记录|这个群还没有任务|还没有 harness 事件|还没有小时用量桶/);
+  assert.equal(await brokenPage.locator('.obs-task').count(), 0);
+  if (shots) await brokenPage.screenshot({ path: path.join(shots, 'office-observe-broken.png'), fullPage: true });
+  await brokenContext.close();
 
   // 入口：顶栏有「观测」链接指向独立页。
   const indexHtml = await (await fetch(`${base}/`)).text();

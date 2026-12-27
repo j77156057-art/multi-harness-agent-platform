@@ -4,6 +4,7 @@
 
     python scripts/data_lifecycle.py inventory
     python scripts/data_lifecycle.py backup [--backups-dir DIR]
+    python scripts/data_lifecycle.py restore BACKUP_DIR [--target-dir DIR]
     python scripts/data_lifecycle.py prune [--trace-days 30] [--key-days 7]
 
 默认读写 ``settings.data_dir``（``AP_DATA_DIR`` 可覆盖）。备份不包含 ``*.key``：
@@ -26,6 +27,7 @@ from app.data_lifecycle import (  # noqa: E402
     backup_data,
     inventory,
     prune_artifacts,
+    restore_backup,
 )
 from app.db.connection import Database  # noqa: E402
 
@@ -37,6 +39,12 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("inventory", help="统计 data 目录占用")
     p_backup = sub.add_parser("backup", help="备份 state.db 与 archives/assistant")
     p_backup.add_argument("--backups-dir", default=None)
+    p_backup.add_argument("--keep", type=int, default=settings.data_backup_keep)
+    p_restore = sub.add_parser(
+        "restore", help="把一份备份校验后展开到新的空目录（不覆盖线上 data）"
+    )
+    p_restore.add_argument("backup_dir")
+    p_restore.add_argument("--target-dir", default=None)
     p_prune = sub.add_parser("prune", help="按保留策略清理助手 trace / 孤儿 live / 失效 key")
     p_prune.add_argument("--trace-days", type=int, default=settings.assistant_trace_keep_days)
     p_prune.add_argument("--key-days", type=int, default=7)
@@ -51,7 +59,15 @@ def main(argv: list[str] | None = None) -> int:
             database,
             data_dir=data_dir,
             backups_dir=Path(args.backups_dir) if args.backups_dir else None,
+            keep=args.keep,
         )
+    elif args.command == "restore":
+        target = (
+            Path(args.target_dir)
+            if args.target_dir
+            else data_dir / "restore" / Path(args.backup_dir).name
+        )
+        payload = restore_backup(args.backup_dir, target_dir=target)
     else:
         payload = prune_artifacts(
             database,

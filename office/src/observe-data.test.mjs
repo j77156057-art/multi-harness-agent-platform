@@ -214,6 +214,32 @@ test('buildTaskViews draws five-stage progress and filters by bucket', () => {
   assert.deepEqual(filterTaskViews(views, 'attention').map((item) => item.id).sort(), ['T3', 'T5']);
 });
 
+test('task search and agent linkage follow owner, assignment and harness event actors', () => {
+  const tasks = [
+    { task_id: 'T1', title: '接入 Token 时间线', status: 'merged', owner: 'a', assigned_harness_ids: ['a'], project_label: '观测演示' },
+    { task_id: 'T2', title: '评审与返工', status: 'awaiting_review', owner: 'b', assigned_harness_ids: ['b'], project_label: '观测演示' },
+    { task_id: 'T3', title: '等待领取', status: 'ready', owner: null, assigned_harness_ids: ['b'], project_label: '其他' },
+  ];
+  const events = [
+    { seq: 1, event_name: 'claim', aggregate_id: 'T1', actor_type: 'harness', actor_id: 'a', created_at: '2026-12-27T10:00:00Z' },
+    { seq: 2, event_name: 'request_changes', aggregate_id: 'T1', actor_type: 'harness', actor_id: 'admin', created_at: '2026-12-27T10:05:00Z' },
+    { seq: 3, event_name: 'claim', aggregate_id: 'T2', actor_type: 'harness', actor_id: 'b', created_at: '2026-12-27T11:00:00Z' },
+    { seq: 4, event_name: 'submit_result', aggregate_id: 'T2', actor_type: 'harness', actor_id: 'b', created_at: '2026-12-27T11:05:00Z' },
+    { seq: 5, event_name: 'verify_passed', aggregate_id: 'T2', actor_type: 'scheduler', actor_id: 'system', created_at: '2026-12-27T11:06:00Z' },
+  ];
+  const views = buildTaskViews(tasks, events);
+  const byId = Object.fromEntries(views.map((view) => [view.id, view]));
+  assert.deepEqual(byId.T1.actorIds.sort(), ['a', 'admin']);
+  assert.deepEqual(byId.T2.actorIds, ['b'], 'scheduler is not a collaborating window');
+  assert.deepEqual(filterTaskViews(views, 'all', { agentId: 'admin' }).map((item) => item.id), ['T1'], 'reviewer sees the task they reviewed');
+  assert.deepEqual(filterTaskViews(views, 'all', { agentId: 'b' }).map((item) => item.id).sort(), ['T2', 'T3'], 'owner/assignee linkage');
+  assert.deepEqual(filterTaskViews(views, 'active', { agentId: 'b' }).map((item) => item.id), ['T2']);
+  assert.deepEqual(filterTaskViews(views, 'done', { agentId: 'b' }), []);
+  assert.deepEqual(filterTaskViews(views, 'all', { query: 'token' }).map((item) => item.id), ['T1'], 'title search is case-insensitive');
+  assert.deepEqual(filterTaskViews(views, 'all', { query: '观测演示' }).map((item) => item.id).sort(), ['T1', 'T2']);
+  assert.deepEqual(filterTaskViews(views, 'all', { agentId: 'a', query: '返工' }), []);
+});
+
 test('buildStageTimings uses claim/submit/verify/merge timestamps and skips incomplete runs', () => {
   const tasks = [
     { task_id: 'T1', status: 'merged', updated_at: '2026-12-27T10:04:00Z' },
@@ -314,6 +340,29 @@ test('buildNetwork puts the administrator at the hub and counts handoffs between
   assert.equal(noAdmin.hub.name, '演示项目');
 });
 
+test('buildNetwork keeps a selected window visible even beyond the top nine', () => {
+  const agents = [
+    { id: 'admin', name: '管理员窗口', role: 'admin', tokens: 0, live: true, liveKnown: true },
+    ...Array.from({ length: 11 }, (_, index) => ({
+      id: `m${index + 1}`,
+      name: `成员${index + 1}`,
+      role: 'member',
+      tokens: 100 - index,
+      live: true,
+      liveKnown: true,
+    })),
+  ];
+  const focused = buildNetwork({ agents, events: [], tasks: [], adminId: 'admin', focusAgentId: 'm11' });
+  assert.equal(focused.nodes.length, 9);
+  assert.equal(focused.nodes.some((node) => node.id === 'm11'), true, 'selected node is kept in the graph');
+  assert.equal(focused.focusId, 'm11');
+  assert.equal(focused.hiddenCount, 2);
+  const unknown = buildNetwork({ agents, events: [], tasks: [], adminId: 'admin', focusAgentId: 'missing' });
+  assert.equal(unknown.focusId, '');
+  const hub = buildNetwork({ agents, events: [], tasks: [], adminId: 'admin', focusAgentId: 'admin' });
+  assert.equal(hub.focusId, 'admin', 'selecting the administrator keeps the hub highlighted');
+});
+
 test('buildSwimlane places harness events on per-agent lanes and lists recent activity', () => {
   const agents = [
     { id: 'admin', name: '管理员窗口', role: 'admin', color: '#111111' },
@@ -333,6 +382,25 @@ test('buildSwimlane places harness events on per-agent lanes and lists recent ac
     }
   }
   assert.equal(buildSwimlane({ agents, events: [], tasks: [] }).hasData, false);
+});
+
+test('buildSwimlane can focus one window without changing the rest of the model', () => {
+  const agents = [
+    { id: 'admin', name: '管理员窗口', role: 'admin', color: '#111111' },
+    { id: 'a', name: '甲窗口', role: 'member', color: '#C2623A' },
+    { id: 'b', name: '乙窗口', role: 'member', color: '#3F6584' },
+  ];
+  const tasks = [{ task_id: 'T1', title: '一' }, { task_id: 'T2', title: '二' }];
+  const focused = buildSwimlane({ agents, events: sampleEvents(), tasks, focusAgentId: 'b' });
+  assert.equal(focused.filtered, true);
+  assert.equal(focused.focusId, 'b');
+  assert.deepEqual(focused.lanes.map((lane) => lane.agent.id), ['b']);
+  assert.equal(focused.recent.every((item) => item.actorId === 'b'), true);
+  assert.ok(focused.lanes[0].markers.length > 0);
+  const empty = buildSwimlane({ agents, events: sampleEvents(), tasks, focusAgentId: 'missing' });
+  assert.equal(empty.hasData, false);
+  assert.equal(empty.filtered, true);
+  assert.deepEqual(empty.lanes, []);
 });
 
 test('buildQuality normalizes capability totals and per-window rates', () => {

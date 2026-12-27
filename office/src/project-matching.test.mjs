@@ -4,10 +4,13 @@ import { test } from 'node:test';
 import {
   duplicateNameCounts,
   findLocalProjectForPlatform,
+  localProjectReconcileTargets,
   localProjectPatchFromPlatform,
   mergePlatformProjects,
+  platformProjectMembership,
   platformProjectsFrom,
   projectLabelWithId,
+  reconcileLocalProjects,
   resolvePlatformMembers,
   visiblePlatformProjects,
 } from './project-matching.js';
@@ -178,4 +181,171 @@ test('visiblePlatformProjects hides linked local records by platform id and uniq
     ['p1', 'p2', 'p3', 'p4'],
     'ambiguous duplicate legacy records keep the platform entry visible',
   );
+});
+
+test('platformProjectMembership splits active/trashed and rejects malformed lists', () => {
+  const membership = platformProjectMembership([
+    { project_id: 'p1', name: 'Alpha' },
+    { project_id: 'p2', name: 'Beta', trashed_at: '2026-12-27T00:00:00Z' },
+  ]);
+  assert.deepEqual([...membership.active], ['p1']);
+  assert.deepEqual([...membership.trashed], ['p2']);
+  assert.deepEqual([...platformProjectMembership([]).active], []);
+  for (const malformed of [
+    null,
+    undefined,
+    {},
+    'not-a-list',
+    42,
+    [null],
+    [{}],
+    [{ project_id: '   ' }],
+    [{ project_id: 'p1' }, 'not-a-row'],
+  ]) {
+    assert.equal(
+      platformProjectMembership(malformed),
+      null,
+      `malformed platform list must be rejected: ${String(JSON.stringify(malformed))}`,
+    );
+  }
+});
+
+test('localProjectReconcileTargets picks only linked records outside active and labels trash vs missing', () => {
+  const local = [
+    { id: 'a', platformProjectId: 'p1' },
+    { id: 'b', platformProjectId: 'p2' },
+    { id: 'c', platformProjectId: 'p3' },
+    { id: 'd', name: 'legacy' },
+    { id: 'e', platformProjectId: '   ' },
+    { id: 'f', name: 'relay', mode: 'relay' },
+  ];
+  const rows = [
+    { project_id: 'p1' },
+    { project_id: 'p2', trashed_at: '2026-12-27T00:00:00Z' },
+  ];
+  assert.deepEqual(localProjectReconcileTargets(local, rows), [
+    { id: 'b', platformProjectId: 'p2', reason: 'trashed' },
+    { id: 'c', platformProjectId: 'p3', reason: 'missing' },
+  ]);
+  assert.equal(localProjectReconcileTargets(local, null), null, 'malformed platform list is unknown, not empty');
+  assert.deepEqual(localProjectReconcileTargets(null, rows), []);
+});
+
+test('reconcileLocalProjects keeps active + legacy records, removes trash/deleted links and preserves order', () => {
+  const A = { id: 'a', name: 'A', platformProjectId: 'p1' };
+  const B = { id: 'b', name: 'B', platformProjectId: 'p2' };
+  const C = { id: 'c', name: 'C', platformProjectId: 'p3' };
+  const D = { id: 'd', name: 'D' };
+  const E = { id: 'e', name: 'E', platformProjectId: '' };
+  const F = { id: 'f', name: 'F', mode: 'relay' };
+  const local = [A, B, C, D, E, F];
+  const rows = [
+    { project_id: 'p1', name: 'A' },
+    { project_id: 'p2', name: 'B', trashed_at: '2026-12-27T00:00:00Z' },
+    { project_id: 'p9', name: 'Other' },
+  ];
+  const result = reconcileLocalProjects(local, rows, { activeId: 'a' });
+  assert.equal(result.valid, true);
+  assert.equal(result.changed, true);
+  assert.deepEqual(result.projects.map((project) => project.id), ['a', 'd', 'e', 'f']);
+  assert.deepEqual(result.projects.map((project) => project.name), ['A', 'D', 'E', 'F']);
+  assert.deepEqual(result.removed, [B, C]);
+  assert.deepEqual(result.removedIds, ['b', 'c']);
+  assert.equal(result.activeId, 'a', 'active project that stays keeps its selection');
+  assert.equal(local.length, 6, 'input array is not mutated');
+
+  assert.equal(reconcileLocalProjects(local, rows, { activeId: 'b' }).activeId, null, 'removed trashed activeId is cleared');
+  assert.equal(reconcileLocalProjects(local, rows, { activeId: 'c' }).activeId, null, 'removed deleted activeId is cleared');
+  assert.equal(reconcileLocalProjects(local, rows, { activeId: 'd' }).activeId, 'd', 'legacy active project is kept');
+
+  const allRows = [
+    { project_id: 'p1', name: 'A' },
+    { project_id: 'p2', name: 'B' },
+    { project_id: 'p3', name: 'C' },
+    { project_id: 'p9', name: 'Other' },
+  ];
+  const unchanged = reconcileLocalProjects(local, allRows, { activeId: 'a' });
+  assert.equal(unchanged.changed, false);
+  assert.deepEqual(unchanged.projects.map((project) => project.id), ['a', 'b', 'c', 'd', 'e', 'f']);
+  assert.deepEqual(unchanged.removedIds, []);
+  assert.equal(unchanged.activeId, 'a');
+});
+
+test('reconcileLocalProjects candidate snapshot protects newly created and re-linked records during confirmation', () => {
+  const candidates = [
+    { id: 'relinked', platformProjectId: 'p-old' },
+    { id: 'recreated', platformProjectId: 'p-new' },
+    { id: 'still-missing', platformProjectId: 'p-gone' },
+    { id: 'now-active', platformProjectId: 'p-active' },
+    { id: 'removed-manually', platformProjectId: 'p-x' },
+  ];
+  const local = [
+    { id: 'relinked', platformProjectId: 'p-other' },
+    { id: 'recreated', platformProjectId: 'p-gone' },
+    { id: 'new-record', platformProjectId: 'p-created-during-confirm' },
+    { id: 'still-missing', platformProjectId: 'p-gone' },
+    { id: 'now-active', platformProjectId: 'p-active' },
+    { id: 'legacy' },
+  ];
+  const result = reconcileLocalProjects(local, [{ project_id: 'p-active' }], {
+    activeId: 'still-missing',
+    candidates,
+  });
+  assert.deepEqual(result.removedIds, ['still-missing']);
+  assert.deepEqual(
+    result.projects.map((project) => project.id),
+    ['relinked', 'recreated', 'new-record', 'now-active', 'legacy'],
+  );
+  assert.equal(result.activeId, null);
+
+  const emptySnapshot = reconcileLocalProjects(local, [], { activeId: 'legacy', candidates: [] });
+  assert.deepEqual(emptySnapshot.removedIds, [], 'empty snapshot never removes anything');
+  assert.equal(emptySnapshot.changed, false);
+});
+
+test('reconcileLocalProjects is conservative on malformed or empty inputs', () => {
+  const local = [
+    { id: 'a', platformProjectId: 'p1' },
+    { id: 'b', platformProjectId: 'p2' },
+    { id: 'd', name: 'legacy' },
+  ];
+  for (const malformed of [
+    null,
+    undefined,
+    {},
+    'not-a-list',
+    42,
+    [null],
+    [{}],
+    [{ project_id: 'p1' }, 'not-a-row'],
+    [{ project_id: '' }],
+  ]) {
+    const result = reconcileLocalProjects(local, malformed, { activeId: 'a' });
+    assert.equal(result.valid, false, `malformed platform input rejected: ${String(JSON.stringify(malformed))}`);
+    assert.equal(result.changed, false);
+    assert.deepEqual(result.projects, local);
+    assert.deepEqual(result.removed, []);
+    assert.deepEqual(result.removedIds, []);
+    assert.equal(result.activeId, 'a');
+  }
+
+  const fromNull = reconcileLocalProjects(null, [], { activeId: null });
+  assert.equal(fromNull.valid, true);
+  assert.deepEqual(fromNull.projects, []);
+  assert.equal(fromNull.activeId, null, 'dropping an activeId that no longer exists in an empty list is safe');
+
+  const blank = reconcileLocalProjects(
+    [{ id: 'x', platformProjectId: '   ' }, { id: 'y' }, { id: 'z', platformProjectId: 'p3' }],
+    [],
+    { activeId: 'z' },
+  );
+  assert.deepEqual(blank.projects.map((project) => project.id), ['x', 'y'], 'blank/missing platformProjectId is never reconciled away');
+  assert.deepEqual(blank.removedIds, ['z']);
+  assert.equal(blank.activeId, null);
+
+  const explicitEmpty = reconcileLocalProjects(local, [], { activeId: 'a' });
+  assert.equal(explicitEmpty.valid, true, 'an explicit empty platform list is authoritative after confirmation');
+  assert.deepEqual(explicitEmpty.projects.map((project) => project.id), ['d']);
+  assert.deepEqual(explicitEmpty.removedIds, ['a', 'b']);
+  assert.equal(explicitEmpty.activeId, null);
 });

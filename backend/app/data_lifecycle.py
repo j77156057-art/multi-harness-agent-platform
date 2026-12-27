@@ -23,8 +23,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -63,39 +65,167 @@ def backup_data(
     *,
     backups_dir: Path | None = None,
     now: datetime | None = None,
+    keep: int | None = None,
 ) -> dict[str, Any]:
-    """把数据库与关键数据目录备份到 ``backups/<时间戳>/``，返回 manifest。"""
+    """把数据库与关键数据目录备份到 ``backups/<时间戳>/``，返回 manifest。
+
+    备份写完先跑 ``PRAGMA integrity_check`` 并记录 ``state.db`` 的 SHA-256；
+    ``keep > 0`` 时只保留最近 N 份时间戳目录。半截备份不冒充成功：失败会清掉
+    本次新建的目录再抛错。
+    """
     root = Path(data_dir) if data_dir else settings.data_dir
     moment = now or datetime.now(UTC)
     stamp = moment.strftime("%Y%m%d-%H%M%S")
     target = (backups_dir or root / "backups") / stamp
+    existed = target.exists()
     target.mkdir(parents=True, exist_ok=True)
-    db_source = Path(database.path).resolve()
-    db_target = target / "state.db"
-    source_conn = sqlite3.connect(f"file:{db_source.as_posix()}?mode=ro", uri=True)
     try:
-        dest_conn = sqlite3.connect(str(db_target))
+        db_source = Path(database.path).resolve()
+        db_target = target / "state.db"
+        source_conn = sqlite3.connect(f"file:{db_source.as_posix()}?mode=ro", uri=True)
         try:
-            source_conn.backup(dest_conn)
+            dest_conn = sqlite3.connect(str(db_target))
+            try:
+                source_conn.backup(dest_conn)
+            finally:
+                dest_conn.close()
         finally:
-            dest_conn.close()
+            source_conn.close()
+        integrity = _database_integrity(db_target)
+        if integrity != "ok":
+            raise RuntimeError(f"backup database failed integrity_check: {integrity}")
+        database_sha256 = _sha256_file(db_target)
+        copied: dict[str, int] = {"state.db": 1}
+        for name in ("archives", "assistant"):
+            copied[name] = _copy_tree(root / name, target / name)
+        removed_backups: list[str] = []
+        if keep is not None and keep > 0:
+            candidates = sorted(
+                [
+                    item
+                    for item in target.parent.iterdir()
+                    if item.is_dir() and re.fullmatch(r"\d{8}-\d{6}", item.name)
+                ],
+                key=lambda item: item.name,
+                reverse=True,
+            )
+            kept = set(candidates[:keep])
+            for item in candidates:
+                if item in kept or item == target:
+                    continue
+                try:
+                    shutil.rmtree(item)
+                    removed_backups.append(item.name)
+                except OSError:
+                    continue
+        manifest = {
+            "created_at": moment.isoformat(),
+            "backup_dir": str(target),
+            "database": str(db_target),
+            "database_sha256": database_sha256,
+            "integrity": integrity,
+            "files": copied,
+            "retention_keep": keep if keep is not None else 0,
+            "removed_backups": removed_backups,
+            "excluded": ["*.key"],
+            "note": "key 文件是凭据，可用 `python -m app.auth issue` 重签，不复制进备份",
+        }
+        (target / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return manifest
+    except Exception:
+        # Only clean a directory this call created; an existing backup at the
+        # same timestamp might be the last known-good copy.
+        if not existed:
+            shutil.rmtree(target, ignore_errors=True)
+        raise
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _database_integrity(path: Path) -> str:
+    connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    try:
+        row = connection.execute("PRAGMA integrity_check").fetchone()
+        return str(row[0]) if row else "unknown"
     finally:
-        source_conn.close()
+        connection.close()
+
+
+def verify_backup(backup_dir: Path | str) -> dict[str, Any]:
+    """校验一份备份：manifest 可读、state.db 存在且 SHA-256/完整性都对得上。"""
+    folder = Path(backup_dir)
+    manifest_path = folder / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError(f"backup has no manifest.json: {folder}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"backup manifest is unreadable: {exc}") from exc
+    db_path = folder / "state.db"
+    if not db_path.is_file():
+        raise ValueError(f"backup has no state.db: {folder}")
+    actual = _sha256_file(db_path)
+    recorded = str(manifest.get("database_sha256") or "")
+    if recorded and recorded != actual:
+        raise ValueError("backup state.db does not match its manifest checksum")
+    integrity = _database_integrity(db_path)
+    if integrity != "ok":
+        raise ValueError(f"backup state.db failed integrity_check: {integrity}")
+    return {"manifest": manifest, "database_sha256": actual, "integrity": integrity}
+
+
+def restore_backup(
+    backup_dir: Path | str,
+    *,
+    target_dir: Path | str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """把一份已校验的备份展开到一个**新的空目录**，供人工停机切换。
+
+    不直接覆盖线上数据目录，也不恢复 ``*.key``：恢复后若旧库中没有当前 key 对应
+    的 token，需要重新签发。目标目录已有内容时拒绝，避免静默覆盖。
+    """
+    source = Path(backup_dir)
+    target = Path(target_dir)
+    if target.exists() and any(target.iterdir()):
+        raise FileExistsError(f"restore target is not empty: {target}")
+    checked = verify_backup(source)
+    manifest = checked["manifest"]
+    target.mkdir(parents=True, exist_ok=True)
     copied: dict[str, int] = {"state.db": 1}
+    shutil.copy2(source / "state.db", target / "state.db")
+    if _sha256_file(target / "state.db") != checked["database_sha256"]:
+        raise RuntimeError("restored state.db does not match the verified checksum")
     for name in ("archives", "assistant"):
-        copied[name] = _copy_tree(root / name, target / name)
-    manifest = {
-        "created_at": moment.isoformat(),
-        "backup_dir": str(target),
-        "database": str(db_target),
+        copied[name] = _copy_tree(source / name, target / name)
+    restored = {
+        "restored_from": str(source),
+        "restored_at": (now or datetime.now(UTC)).isoformat(),
+        "target_dir": str(target),
+        "database": str(target / "state.db"),
+        "database_sha256": checked["database_sha256"],
+        "integrity": checked["integrity"],
         "files": copied,
         "excluded": ["*.key"],
-        "note": "key 文件是凭据，可用 `python -m app.auth issue` 重签，不复制进备份",
+        "source_created_at": manifest.get("created_at"),
+        "note": (
+            "state.db 与 archives/assistant 已展开到目标目录；*.key 不随备份恢复。"
+            "先停服务再把目标目录切为正式 data 目录；若当前 key 对应 token 不在旧库中，"
+            "请重新签发并重启 worker。"
+        ),
     }
-    (target / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    (target / "restore.json").write_text(
+        json.dumps(restored, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    return manifest
+    return restored
 
 
 def _trace_mentions_group(path: Path, group_ids: set[str]) -> bool:
@@ -247,14 +377,14 @@ def prune_artifacts(
                 continue
 
     # key 文件：只删「凭据表里查不到」或「已吊销且够老」的孤儿；仍有效的绝不碰。
-    token_rows = database.read("SELECT token_hash, revoked_at FROM auth_tokens")
-    hashes = {str(row["token_hash"]) for row in token_rows}
-    revoked = {str(row["token_hash"]) for row in token_rows if row["revoked_at"] is not None}
+    # 删前逐文件重查 DB，不用开头快照；同时要求文件本身也超过保留期（mtime），
+    # 这样清理窗口里刚签发的新 key 不会被当成“表里查不到”的孤儿误删。
     key_cutoff = moment.timestamp() - key_keep_days * 86400
     removed_keys: list[str] = []
     for path in sorted(root.glob("*.key")):
         try:
-            if path.stat().st_size > 200:
+            info = path.stat()
+            if info.st_size > 200 or info.st_mtime >= key_cutoff:
                 continue
             raw = path.read_text(encoding="utf-8").strip()
         except OSError:
@@ -262,9 +392,10 @@ def prune_artifacts(
         if not raw.startswith("apt_"):
             continue
         digest = hash_token(raw)
-        if digest in hashes and digest not in revoked:
-            continue
-        if digest in revoked and path.stat().st_mtime >= key_cutoff:
+        row = database.read(
+            "SELECT revoked_at FROM auth_tokens WHERE token_hash = ? LIMIT 1", (digest,)
+        )
+        if row and row[0]["revoked_at"] is None:
             continue
         try:
             path.unlink()

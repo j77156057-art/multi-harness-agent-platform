@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from app.auth.tokens import TokenService
 from app.config import settings
 from app.events.store import EventStore
@@ -341,7 +343,7 @@ def test_a_project_with_append_only_evidence_is_purged_and_the_evidence_stays(
 def test_a_project_with_a_live_lease_is_skipped_with_a_reason(tmp_path, monkeypatch):
     """租约没释放 = 可能还有窗口在那个工作区里干活 —— 这时候不清，并说清原因。
 
-    这是清扫里唯一剩下的"该跳过"的理由：清垃圾与打断正在干的活是两件事。
+    清垃圾与打断正在干的活是两件事；除了租约，验收/评审/合入的在途载体也不能删。
     """
     client, database, token = _env(tmp_path, monkeypatch)
     _seed(client, database, token, "proj-busy", "proj-busy-g1", "T-BUSY")
@@ -364,3 +366,139 @@ def test_a_project_with_a_live_lease_is_skipped_with_a_reason(tmp_path, monkeypa
     # 没清：项目与租约都还在。
     assert database.read("SELECT 1 FROM projects WHERE project_id = 'proj-busy'")
     assert database.read("SELECT 1 FROM leases WHERE lease_id = 'L-BUSY'")
+
+
+def _seed_attempt(database, task_id: str, attempt_id: str) -> str:
+    """给已种下的任务补一条可挂 verify_job / review 的当前 attempt。"""
+    with database.transaction() as conn:
+        conn.execute(
+            "INSERT INTO task_attempts(attempt_id, task_id, attempt_no, owner, fencing_epoch,"
+            " status, created_at) VALUES (?, ?, 1, 'claude-code', 1, 'submitted',"
+            " '2026-11-01T00:00:00+00:00')",
+            (attempt_id, task_id),
+        )
+        conn.execute(
+            "UPDATE tasks SET current_attempt_id = ?, current_epoch = 1 WHERE task_id = ?",
+            (attempt_id, task_id),
+        )
+    return attempt_id
+
+
+def _trash_old(database, project_id: str) -> None:
+    old = (datetime.now(UTC) - timedelta(days=TRASH_RETAIN_DAYS + 1)).isoformat()
+    with database.transaction() as conn:
+        conn.execute("UPDATE projects SET trashed_at = ? WHERE project_id = ?", (old, project_id))
+
+
+@pytest.mark.parametrize("job_status", ["queued", "running"])
+def test_an_active_verify_job_skips_the_purge(tmp_path, monkeypatch, job_status):
+    """校验任务还在排队/执行时，即使没有租约，也不能把项目删掉。"""
+    client, database, token = _env(tmp_path, monkeypatch)
+    _seed(client, database, token, "proj-verify", "proj-verify-g1", "T-VERIFY")
+    attempt_id = _seed_attempt(database, "T-VERIFY", "T-VERIFY.a1")
+    with database.transaction() as conn:
+        conn.execute("UPDATE tasks SET status = 'verifying' WHERE task_id = 'T-VERIFY'")
+        conn.execute(
+            'INSERT INTO verify_jobs(job_id, task_id, attempt_id, "commit", status)'
+            " VALUES ('J-VERIFY', 'T-VERIFY', ?, 'abc1234', ?)",
+            (attempt_id, job_status),
+        )
+    _trash_old(database, "proj-verify")
+
+    purged, skipped = purge_due_projects_detailed(database)
+
+    assert purged == []
+    assert [item["project_id"] for item in skipped] == ["proj-verify"]
+    assert "验收" in skipped[0]["reason"]
+    assert database.read("SELECT 1 FROM projects WHERE project_id = 'proj-verify'")
+    assert database.read("SELECT 1 FROM verify_jobs WHERE job_id = 'J-VERIFY'")
+
+
+def test_a_verifying_task_without_a_job_row_still_skips_the_purge(tmp_path, monkeypatch):
+    """任务刚进 verifying、job 行还没写出来时也有同样的空窗，不能漏。"""
+    client, database, token = _env(tmp_path, monkeypatch)
+    _seed(client, database, token, "proj-verifying", "proj-verifying-g1", "T-VERIFYING")
+    _seed_attempt(database, "T-VERIFYING", "T-VERIFYING.a1")
+    with database.transaction() as conn:
+        conn.execute("UPDATE tasks SET status = 'verifying' WHERE task_id = 'T-VERIFYING'")
+    _trash_old(database, "proj-verifying")
+
+    purged, skipped = purge_due_projects_detailed(database)
+
+    assert purged == []
+    assert [item["project_id"] for item in skipped] == ["proj-verifying"]
+    assert "验收" in skipped[0]["reason"]
+    assert database.read("SELECT 1 FROM projects WHERE project_id = 'proj-verifying'")
+
+
+def test_a_live_review_claim_skips_the_purge(tmp_path, monkeypatch):
+    """评审租约不在 leases 表里；只查 leases 会在评审途删项目。"""
+    client, database, token = _env(tmp_path, monkeypatch)
+    _seed(client, database, token, "proj-review", "proj-review-g1", "T-REVIEW")
+    attempt_id = _seed_attempt(database, "T-REVIEW", "T-REVIEW.a1")
+    with database.transaction() as conn:
+        conn.execute("UPDATE tasks SET status = 'awaiting_review' WHERE task_id = 'T-REVIEW'")
+        conn.execute(
+            "INSERT INTO reviews(review_id, task_id, attempt_id, reviewer_harness_id,"
+            " reviewer_provider, status, lease_until, fencing_epoch, reviewed_commit,"
+            " review_revision) VALUES ('RV-LIVE', 'T-REVIEW', ?, 'reviewer-1',"
+            " 'anthropic', 'claimed', '2099-01-01T00:00:00+00:00', 1, 'abc1234', 1)",
+            (attempt_id,),
+        )
+    _trash_old(database, "proj-review")
+
+    purged, skipped = purge_due_projects_detailed(database)
+
+    assert purged == []
+    assert [item["project_id"] for item in skipped] == ["proj-review"]
+    assert "评审" in skipped[0]["reason"]
+    assert database.read("SELECT 1 FROM projects WHERE project_id = 'proj-review'")
+    assert database.read("SELECT 1 FROM reviews WHERE review_id = 'RV-LIVE'")
+
+
+def test_an_expired_claimed_review_does_not_block_the_purge(tmp_path, monkeypatch):
+    """过期 claim 不是活载体；冻结的过期行不能把回收站永远卡住。"""
+    client, database, token = _env(tmp_path, monkeypatch)
+    _seed(client, database, token, "proj-review-old", "proj-review-old-g1", "T-OLD-REVIEW")
+    attempt_id = _seed_attempt(database, "T-OLD-REVIEW", "T-OLD-REVIEW.a1")
+    with database.transaction() as conn:
+        conn.execute("UPDATE tasks SET status = 'awaiting_review' WHERE task_id = 'T-OLD-REVIEW'")
+        conn.execute(
+            "INSERT INTO reviews(review_id, task_id, attempt_id, reviewer_harness_id,"
+            " reviewer_provider, status, lease_until, fencing_epoch, reviewed_commit,"
+            " review_revision) VALUES ('RV-OLD', 'T-OLD-REVIEW', ?, 'reviewer-1',"
+            " 'anthropic', 'claimed', '2020-01-01T00:00:00+00:00', 1, 'abc1234', 1)",
+            (attempt_id,),
+        )
+    _trash_old(database, "proj-review-old")
+
+    purged, skipped = purge_due_projects_detailed(database)
+
+    assert [item["project_id"] for item in purged] == ["proj-review-old"]
+    assert skipped == []
+    assert not database.read("SELECT 1 FROM projects WHERE project_id = 'proj-review-old'")
+
+
+@pytest.mark.parametrize("carrier", ["task", "intent"])
+def test_an_unfinished_merge_skips_the_purge(tmp_path, monkeypatch, carrier):
+    """合入中的任务，或尚未收口的发布/合入意图，都说明还有人在这项目上干活。"""
+    client, database, token = _env(tmp_path, monkeypatch)
+    _seed(client, database, token, "proj-merge", "proj-merge-g1", "T-MERGE")
+    _seed_attempt(database, "T-MERGE", "T-MERGE.a1")
+    with database.transaction() as conn:
+        if carrier == "task":
+            conn.execute("UPDATE tasks SET status = 'merging' WHERE task_id = 'T-MERGE'")
+        else:
+            conn.execute(
+                "INSERT INTO side_effect_intents(intent_id, type, task_id, status,"
+                " idempotency_key) VALUES ('INT-MERGE', 'merge', 'T-MERGE', 'pending',"
+                " 'merge-key-1')"
+            )
+    _trash_old(database, "proj-merge")
+
+    purged, skipped = purge_due_projects_detailed(database)
+
+    assert purged == []
+    assert [item["project_id"] for item in skipped] == ["proj-merge"]
+    assert "合入" in skipped[0]["reason"]
+    assert database.read("SELECT 1 FROM projects WHERE project_id = 'proj-merge'")

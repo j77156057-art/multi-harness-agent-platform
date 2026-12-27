@@ -103,7 +103,7 @@ function Post-Json([string]$path, $body, [string]$token, [hashtable]$extraHeader
 function Test-Http([string]$url, [int]$timeoutSec = 3) {
     try {
         $response = Invoke-WebRequest -Uri $url -Method Get -TimeoutSec $timeoutSec -UseBasicParsing
-        return [bool]($response.StatusCode -ge 200 -and $response.StatusCode -lt 500)
+        return [bool]($response.StatusCode -ge 200 -and $response.StatusCode -lt 300)
     } catch { return $false }
 }
 
@@ -146,7 +146,7 @@ function Wait-Http([string]$url, [int]$seconds) {
 function Issue-Token([string]$type, [string]$id) {
     Push-Location $backend
     try {
-        $output = & $python -m app.auth issue --type $type --id $id --label 'start-fresh' 2>&1
+        $output = & $python -m app.auth issue --type $type --id $id --label 'start-fresh' --rotate 2>&1
         $code = $LASTEXITCODE
     } finally {
         Pop-Location
@@ -172,6 +172,21 @@ function Save-Key([string]$name, [string]$token) {
     Set-Content -Path (Join-Path $dataDir "$name.key") -Value $token -NoNewline -Encoding ascii
 }
 
+# Does the platform still accept this key, and is it the identity we think?
+# 'unknown' means the backend did not answer a definite auth verdict; callers
+# keep the existing key rather than rotating a possibly-working credential.
+function Get-TokenVerdict([string]$token, [string]$subjectId, [string]$subjectType = 'harness') {
+    if (-not $token) { return 'missing' }
+    $who = Get-Json -path '/api/v1/auth/whoami' -token $token -timeoutSec 10
+    if ($who -and $who.subject) {
+        if ([string]$who.subject.id -eq $subjectId -and [string]$who.subject.type -eq $subjectType) { return 'ok' }
+        return 'rejected'
+    }
+    $status = if ($who -and $who.__status) { [int]$who.__status } else { 0 }
+    if ($status -eq 401 -or $status -eq 403) { return 'rejected' }
+    return 'unknown'
+}
+
 function Start-Python([string]$title, [string[]]$arguments) {
     $safe = $title -replace '[^A-Za-z0-9_.-]', '-'
     $stdout = Join-Path $logDir "$safe.out.log"
@@ -190,14 +205,105 @@ function Start-Python([string]$title, [string[]]$arguments) {
     return $process
 }
 
+# Is a long-running Python role from THIS checkout alive? Match the module flag
+# exactly (so an argument or path that merely contains "app.scheduler" does
+# not count) and require this script's root in the command line. Another
+# instance running on a different port must not make this one believe its own
+# runtime/scheduler/backend is alive -- that blocked self-healing and made
+# isolated start-fresh instances interfere with each other.
+function Test-PythonRole([string]$module) {
+    $pattern = '(\s|^)-m\s+"?' + [regex]::Escape($module) + '"?(\s|$)'
+    $rootPattern = [regex]::Escape($PSScriptRoot)
+    foreach ($process in Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue) {
+        if ($process.CommandLine -and $process.CommandLine -match $pattern -and $process.CommandLine -match $rootPattern) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Start-CoreLoops([switch]$Quiet) {
+    $ok = $true
+    $roles = @(
+        @{ Name = 'runtime'; Module = 'app.runtime'; Args = @('-m', 'app.runtime', '--loop', '--interval', '15') },
+        @{ Name = 'scheduler'; Module = 'app.scheduler'; Args = @('-m', 'app.scheduler', '--loop') }
+    )
+    foreach ($role in $roles) {
+        if (Test-PythonRole $role.Module) {
+            if (-not $Quiet) { Write-Step "$($role.Name) already running" }
+            continue
+        }
+        Write-Host "[fresh] $($role.Name) is not running; starting it"
+        if (-not (Start-Python $role.Name $role.Args)) {
+            Write-Host "[fresh] ERROR: $($role.Name) failed to start (see data\logs\$($role.Name).err.log)"
+            $ok = $false
+        }
+    }
+    return $ok
+}
+
+# Start one role and wait for its readiness endpoint. Returns $true only when it
+# actually answers, so the first run can fail loudly and watch can retry.
+function Start-BackendProcess([int]$timeoutSec = 60) {
+    if (-not (Start-Python 'backend' @('-m', 'app.main'))) { return $false }
+    if (-not (Wait-Http "$Url/health" $timeoutSec)) {
+        Write-Host "[fresh] ERROR: backend did not become ready on $Url (see data\logs\backend.err.log)"
+        return $false
+    }
+    return $true
+}
+
+function Start-OfficeProcess([int]$timeoutSec = 90) {
+    $env:OFFICE_PORT = $officePort
+    $env:OFFICE_FORMAL_UPSTREAM = $Url
+    $env:OFFICE_FORMAL_TOKEN_FILE = (Join-Path $dataDir 'office-operator.key')
+    $env:OFFICE_FORMAL_ADMIN_TOKEN_FILE = (Join-Path $dataDir "$Admin.key")
+    $env:OFFICE_FORMAL_PROJECT = $Project
+    $env:OFFICE_FORMAL_GROUP = $Group
+    # Keep Vite's optimized-deps cache under this instance's data directory so
+    # two isolated roots (or a test sharing node_modules) do not fight over
+    # node_modules/.vite and leave cache files in the checkout.
+    $env:OFFICE_VITE_CACHE_DIR = Join-Path $dataDir 'vite-cache'
+    $stdout = Join-Path $logDir 'office.out.log'
+    $stderr = Join-Path $logDir 'office.err.log'
+    $officeProcess = Start-Process -FilePath 'node' -ArgumentList 'scripts/start-office.mjs' -WorkingDirectory $office `
+        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -WindowStyle Hidden
+    if (-not (Wait-Http "$OfficeUrl/api/formal/status" $timeoutSec)) {
+        Write-Host "[fresh] ERROR: the office did not come up on $OfficeUrl (see data\logs\office.err.log); pid $($officeProcess.Id)"
+        return $false
+    }
+    Write-Step "office ready on $OfficeUrl"
+    return $true
+}
+
+function Test-OfficeProcess {
+    # Look at this instance's office port, not at every start-office.mjs process
+    # on the machine: another checkout's office used to make this watch loop
+    # refuse to restart its own dead office.
+    if (-not $officePort) { return $false }
+    try {
+        return [bool](Get-NetTCPConnection -LocalPort $officePort -State Listen -ErrorAction SilentlyContinue)
+    } catch {
+        return $false
+    }
+}
+
 # Is a process for this window already running? Two workers on one group fight
 # over the same tasks, which is worse than no worker at all. The match is exact:
 # `--harness-id codex` must not match `--harness-id codex-member-1`.
-function Test-Worker([string]$harnessId) {
-    $pattern = '--harness-id\s+' + [regex]::Escape($harnessId) + '(\s|$)'
+function Test-Worker([string]$harnessId, [string]$group = '') {
+    # Workers name their id argument differently: member windows use --harness-id,
+    # the administrator worker uses --admin-harness-id, the assistant uses
+    # --assistant-id and relay uses --relay-id. Matching only --harness-id missed
+    # the latter three, so the watch loop started another administrator (and
+    # assistant/relay) worker every cycle after a CLI appeared.
+    $idFlags = @('--harness-id', '--admin-harness-id', '--assistant-id', '--relay-id')
+    $flagPattern = '(^|\s)(?:' + (($idFlags | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\s+"?' + [regex]::Escape($harnessId) + '"?(\s|$)'
+    $groupPattern = ''
+    if ($group) { $groupPattern = '(^|\s)--group\s+"?' + [regex]::Escape($group) + '"?(\s|$)' }
     foreach ($process in Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue) {
-        if ($process.CommandLine -and $process.CommandLine -match $pattern) {
-            return $true
+        if ($process.CommandLine -and $process.CommandLine -match $flagPattern) {
+            if (-not $groupPattern -or $process.CommandLine -match $groupPattern) { return $true }
         }
     }
     return $false
@@ -241,7 +347,7 @@ function Register-Window($entry, [string]$operatorId, [string]$token) {
 # writes data/<id>.key and starts that window's worker. The office only does
 # this for windows the platform has registered.
 function Start-Window([string]$harnessId) {
-    if (Test-Worker $harnessId) { return 'worker already running' }
+    if (Test-Worker $harnessId $Group) { return 'worker already running' }
     $result = Post-Office '/api/formal/harnesses/provision' @{ harness_id = $harnessId }
     if ($result -and $result.__status -and $result.__status -ge 400) {
         return "failed: $($result.__error)"
@@ -264,17 +370,39 @@ function Add-ProjectMember([string]$harnessId, [string]$token) {
     return ''
 }
 
-# Was the office already running for a *different* group? Provisioning would
-# then start workers that never see this project's tasks, and the run would look
-# successful while nothing could be dispatched.
-function Assert-OfficeScope([string]$group) {
-    $tasks = Get-Office '/api/formal/tasks'
-    if ($tasks -and $tasks.tasks) {
-        foreach ($task in $tasks.tasks) {
-            if ($task.group_id -and $task.group_id -ne $group) {
-                throw "the office on $OfficeUrl is serving group '$($task.group_id)', not '$group'. Stop it (or pass -OfficeUrl) and run this script again."
-            }
-        }
+# Add a window to the project roster once per script run. The watcher used to
+# call Add-ProjectMember on every pass, which put a person's explicit removal
+# straight back within one interval. New windows still get added; a failed add
+# is retried (and not recorded as done).
+$script:membersAdded = @{}
+function Ensure-ProjectMember([string]$harnessId) {
+    if ($script:membersAdded.ContainsKey($harnessId)) { return '' }
+    $problem = Add-ProjectMember $harnessId $operatorToken
+    if (-not $problem) { $script:membersAdded[$harnessId] = $true }
+    return $problem
+}
+
+# Was the office already running for a *different* project/group, or not even
+# connected? The empty task list used to make this check pass silently.
+function Get-OfficeScopeProblem([string]$project, [string]$group) {
+    $status = Get-Office '/api/formal/status'
+    if (-not $status) { return "the office on $OfficeUrl did not answer /api/formal/status" }
+    if (-not $status.configured -or -not $status.connected) {
+        return "the office on $OfficeUrl is not connected to a formal platform (configured=$($status.configured), connected=$($status.connected))"
+    }
+    if ([string]$status.project_id -ne $project) {
+        return "the office on $OfficeUrl is serving project '$($status.project_id)', not '$project'"
+    }
+    if ([string]$status.group_id -ne $group) {
+        return "the office on $OfficeUrl is serving group '$($status.group_id)', not '$group'"
+    }
+    return ''
+}
+
+function Assert-OfficeScope([string]$project, [string]$group) {
+    $problem = Get-OfficeScopeProblem $project $group
+    if ($problem) {
+        throw "$problem. Stop it (or pass -Project/-Group/-OfficeUrl) and run this script again."
     }
 }
 
@@ -293,28 +421,13 @@ New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 # -- 2. backend -------------------------------------------------------------
 $port = ([Uri]$Url).Port
 $officePort = ([Uri]$OfficeUrl).Port
-$health = Get-Json -path '/health'
-if ($health -and $health.status) {
-    if ($health.config.auth_mode -ne 'enforce') {
-        throw "Something is already listening on $Url with auth_mode=off (probably start.bat). Stop it first: the office refuses to run against a backend without forced authentication."
-    }
-    Write-Step "backend already running on $Url"
-} else {
-    $env:AP_AUTH_MODE = 'enforce'
-    $env:AP_ADMIN_SUBJECTS = $Admin
-    $env:AP_PORT = $port
-    $env:AP_CANONICAL_REPO = $canonicalRepo
-    $env:AP_WORKTREE_ROOT = $worktreeRoot
-    if ($RequireAllocation) { $env:AP_ALLOCATION_REQUIRED_GROUPS = $Group }
-    Start-Python 'backend' @('-m', 'app.main') | Out-Null
-    if (-not (Wait-Http "$Url/health" 60)) { throw "the backend did not become ready on $Url (see data\logs\backend.err.log)" }
-    Write-Step "backend ready on $Url (auth_mode=enforce)"
-}
 
-# These have to be set for every process this script starts, including when the
-# backend was already up.
+# These have to be set before the first spawned process, not only when this
+# run starts the backend: runtime/scheduler/workers and watch-loop restarts
+# inherit them.
 $env:AP_AUTH_MODE = 'enforce'
 $env:AP_ADMIN_SUBJECTS = $Admin
+$env:AP_PORT = $port
 $env:AP_CANONICAL_REPO = $canonicalRepo
 $env:AP_WORKTREE_ROOT = $worktreeRoot
 if ($RequireAllocation) {
@@ -330,6 +443,37 @@ if ($RequireAllocation) {
     Remove-Item Env:\AP_ALLOCATION_REQUIRED_GROUPS -ErrorAction SilentlyContinue
 }
 
+# -- 2b. canonical repository ------------------------------------------------
+# The runtime loads its policy from the canonical repository and the first
+# claim freezes its integration HEAD. Workers used to create it lazily, but a
+# fresh machine with no CLI installed yet has no worker: runtime crashed with
+# WinError 267 / NotADirectoryError in a watch loop and restarted every cycle.
+# start-demo prepares the same repo with the same idempotent call.
+Write-Step 'preparing canonical repository (canonical.git)'
+Push-Location $backend
+try {
+    $canonicalOut = & $python -c 'from app.git.repo import CanonicalRepo; CanonicalRepo.from_settings().ensure()' 2>&1
+} finally {
+    Pop-Location
+}
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $canonicalRepo 'HEAD'))) {
+    throw "could not prepare the canonical repository (canonical.git): $canonicalOut"
+}
+
+$health = Get-Json -path '/health' -timeoutSec 3
+if ($health -and $health.status) {
+    if ($health.config.auth_mode -ne 'enforce') {
+        throw "Something is already listening on $Url with auth_mode=off (probably start.bat). Stop it first: the office refuses to run against a backend without forced authentication."
+    }
+    Write-Step "backend already running on $Url"
+} else {
+    if (Test-PythonRole 'app.main') {
+        throw "a backend process is running but $Url/health is not answering. Check data\logs\backend.err.log, or stop the old backend and run this script again."
+    }
+    if (-not (Start-BackendProcess)) { throw "the backend did not become ready on $Url (see data\logs\backend.err.log)" }
+    Write-Step "backend ready on $Url (auth_mode=enforce)"
+}
+
 # -- 3. tokens --------------------------------------------------------------
 $operatorToken = Read-Key 'office-operator'
 if (-not $operatorToken) {
@@ -340,7 +484,18 @@ if (-not $operatorToken) {
 }
 $whoami = Get-Json -path '/api/v1/auth/whoami' -token $operatorToken
 if (-not $whoami -or -not $whoami.subject) {
-    throw "the operator token in data\office-operator.key is not accepted ($($whoami.__error)). Delete that file and run this script again."
+    $verdict = Get-TokenVerdict $operatorToken 'operator' 'human'
+    if ($verdict -ne 'rejected') {
+        throw "could not verify the operator token in data\office-operator.key (backend auth check failed)."
+    }
+    Write-Step 'operator token was rejected; rotating data\office-operator.key'
+    $operatorToken = Issue-Token 'human' 'operator'
+    if (-not $operatorToken) { throw 'the operator token was rejected and could not be reissued.' }
+    Save-Key 'office-operator' $operatorToken
+    $whoami = Get-Json -path '/api/v1/auth/whoami' -token $operatorToken
+    if (-not $whoami -or -not $whoami.subject) {
+        throw "the freshly issued operator token was not accepted ($($whoami.__error))."
+    }
 }
 $operatorId = [string]$whoami.subject.id
 Write-Step "operator: $operatorId"
@@ -395,6 +550,15 @@ if ($registered -and $registered.__status -and $registered.__status -ge 400 -and
 }
 Write-Step "administrator window $Admin runs on $($adminEntry.Id) ($($adminEntry.Adapter))"
 $adminToken = Read-Key $Admin
+if ($adminToken) {
+    $adminVerdict = Get-TokenVerdict $adminToken $Admin 'harness'
+    if ($adminVerdict -eq 'rejected') {
+        Write-Step 'administrator token was rejected; rotating it'
+        $adminToken = ''
+    } elseif ($adminVerdict -eq 'unknown') {
+        Write-Step "WARNING: could not verify the administrator token; keeping data\$Admin.key as is."
+    }
+}
 if (-not $adminToken) {
     $adminToken = Issue-Token 'harness' $Admin
     if ($adminToken) {
@@ -406,30 +570,18 @@ if (-not $adminToken) {
 }
 
 # -- 6. the loops that make a dispatched task actually finish ---------------
-$script:loopsUp = $false
-foreach ($running in @(Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue)) {
-    if ($running.CommandLine -and ($running.CommandLine -like '*app.runtime*' -or $running.CommandLine -like '*app.scheduler*')) {
-        $script:loopsUp = $true
-    }
+if (-not (Start-CoreLoops)) {
+    throw 'runtime/scheduler did not stay up; fix the errors above and run this script again.'
 }
-if ($script:loopsUp) {
-    Write-Step 'runtime/scheduler already running'
-} else {
-    Start-Python 'runtime' @('-m', 'app.runtime', '--loop', '--interval', '15') | Out-Null
-    # Without the scheduler nothing recycles worktrees: the cap (8) fills up with
-    # dead attempts and every new task fails to get one.
-    Start-Python 'scheduler' @('-m', 'app.scheduler', '--loop') | Out-Null
-}
-$script:adminStarted = $false
 function Start-AdminWorker {
-    if (Test-Worker $Admin) { $script:adminStarted = $true; return }
+    if (Test-Worker $Admin $Group) { return $false }
     $args = @('-m', 'app.admin.worker', '--url', $Url, '--group', $Group, '--admin-harness-id', $Admin,
         '--token-file', (Join-Path $dataDir "$Admin.key"), '--review-rounds', '2')
-    Start-Python 'administrator' $args | Out-Null
-    $script:adminStarted = $true
+    $process = Start-Python 'administrator' $args
+    return [bool]$process
 }
 if ($readyIds -contains $adminEntry.Id) {
-    Start-AdminWorker
+    $null = Start-AdminWorker
 } else {
     Write-Step "administrator window stays idle until $($adminEntry.Id) is installed (until then approve submitted work by hand in the office)"
 }
@@ -457,6 +609,15 @@ if ($assistantRegistered -and $assistantRegistered.__status -and $assistantRegis
     Write-Step "WARNING: could not register the assistant window: $($assistantRegistered.__error)"
 }
 $assistantToken = Read-Key $Assistant
+if ($assistantToken) {
+    $assistantVerdict = Get-TokenVerdict $assistantToken $Assistant 'harness'
+    if ($assistantVerdict -eq 'rejected') {
+        Write-Step 'assistant token was rejected; rotating it'
+        $assistantToken = ''
+    } elseif ($assistantVerdict -eq 'unknown') {
+        Write-Step "WARNING: could not verify the assistant token; keeping data\$Assistant.key as is."
+    }
+}
 if (-not $assistantToken) {
     $assistantToken = Issue-Token 'harness' $Assistant
     if ($assistantToken) {
@@ -476,21 +637,19 @@ function Test-FreeModel([string]$token) {
     return $false
 }
 
-$script:assistantStarted = $false
 function Start-AssistantWorker {
-    if ($script:assistantStarted) { return }
-    if (Test-Worker $Assistant) { $script:assistantStarted = $true; return }
-    if (-not $assistantToken) { return }
+    if (Test-Worker $Assistant $Group) { return $false }
+    if (-not $assistantToken) { return $false }
     if (-not (Test-FreeModel $assistantToken)) {
         Write-Step 'assistant stays idle: the pool has no free model yet (install any CLI and it starts)'
-        return
+        return $false
     }
     $args = @('-m', 'app.assistant.worker', '--url', $Url, '--group', $Group, '--assistant-id', $Assistant,
         '--token-file', (Join-Path $dataDir "$Assistant.key"), '--interval', '5')
-    Start-Python 'assistant' $args | Out-Null
-    $script:assistantStarted = $true
+    $process = Start-Python 'assistant' $args
+    return [bool]$process
 }
-Start-AssistantWorker
+$null = Start-AssistantWorker
 
 # -- 6c. relay mode (mailbox) ------------------------------------------------
 # Off unless AP_RELAY_MODE says otherwise: it changes how harnesses talk (they write
@@ -516,7 +675,17 @@ if (@('1', 'true', 'yes', 'on') -contains $relayFlag) {
     if ($relayRegistered -and $relayRegistered.__status -and $relayRegistered.__status -ge 400 -and $relayRegistered.__status -ne 409) {
         Write-Step "WARNING: could not register the relay window: $($relayRegistered.__error)"
     }
-    if (-not (Read-Key $Relay)) {
+    $relayToken = Read-Key $Relay
+    if ($relayToken) {
+        $relayVerdict = Get-TokenVerdict $relayToken $Relay 'harness'
+        if ($relayVerdict -eq 'rejected') {
+            Write-Step 'relay token was rejected; rotating it'
+            $relayToken = ''
+        } elseif ($relayVerdict -eq 'unknown') {
+            Write-Step 'WARNING: could not verify the relay token; keeping its key file as is.'
+        }
+    }
+    if (-not $relayToken) {
         $relayToken = Issue-Token 'harness' $Relay
         if ($relayToken) {
             Save-Key $Relay $relayToken
@@ -526,7 +695,7 @@ if (@('1', 'true', 'yes', 'on') -contains $relayFlag) {
         }
     }
     New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot 'relay\outbox') | Out-Null
-    if (-not (Test-Worker $Relay)) {
+    if (-not (Test-Worker $Relay $Group)) {
         $relayArgs = @('-m', 'app.relay.worker', '--url', $Url, '--group', $Group, '--relay-id', $Relay,
             '--token-file', (Join-Path $dataDir "$Relay.key"), '--root', (Join-Path $PSScriptRoot 'relay'),
             '--db', (Join-Path $dataDir 'state.db'), '--admin', $Admin, '--interval', '5')
@@ -540,28 +709,17 @@ if (@('1', 'true', 'yes', 'on') -contains $relayFlag) {
 if (Test-Http "$OfficeUrl/api/formal/status") {
     Write-Step "office already running on $OfficeUrl"
 } else {
-    $env:OFFICE_PORT = $officePort
-    $env:OFFICE_FORMAL_UPSTREAM = $Url
-    $env:OFFICE_FORMAL_TOKEN_FILE = (Join-Path $dataDir 'office-operator.key')
-    $env:OFFICE_FORMAL_ADMIN_TOKEN_FILE = (Join-Path $dataDir "$Admin.key")
-    $env:OFFICE_FORMAL_PROJECT = $Project
-    $env:OFFICE_FORMAL_GROUP = $Group
-    $stdout = Join-Path $logDir 'office.out.log'
-    $stderr = Join-Path $logDir 'office.err.log'
-    $officeProcess = Start-Process -FilePath 'node' -ArgumentList 'scripts/start-office.mjs' -WorkingDirectory $office `
-        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -WindowStyle Hidden
-    if (-not (Wait-Http "$OfficeUrl/api/formal/status" 90)) {
-        throw "the office did not come up on $OfficeUrl (see data\logs\office.err.log); pid $($officeProcess.Id)"
+    if (-not (Start-OfficeProcess)) {
+        throw "the office did not come up on $OfficeUrl (see data\logs\office.err.log)"
     }
-    Write-Step "office ready on $OfficeUrl"
 }
-Assert-OfficeScope $Group
+Assert-OfficeScope $Project $Group
 
 # -- 8. one window per installed CLI ---------------------------------------
 foreach ($entry in $readyBases) {
     $problem = Register-Window $entry $operatorId $operatorToken
     if ($problem) { Write-Step "WARNING: window $($entry.Id): $problem"; continue }
-    $memberProblem = Add-ProjectMember $entry.Id $operatorToken
+    $memberProblem = Ensure-ProjectMember $entry.Id
     if ($memberProblem) { Write-Step "WARNING: window $($entry.Id): $memberProblem"; continue }
     $outcome = Start-Window $entry.Id
     Write-Step "window $($entry.Id): $outcome"
@@ -572,20 +730,18 @@ function Find-NewWork {
     foreach ($entry in $ready) {
         $problem = Register-Window $entry $operatorId $operatorToken
         if ($problem) { Write-Host "[fresh] $((Get-Date).ToString('HH:mm:ss')) WARNING $($entry.Id): $problem"; continue }
-        $memberProblem = Add-ProjectMember $entry.Id $operatorToken
+        $memberProblem = Ensure-ProjectMember $entry.Id
         if ($memberProblem) { Write-Host "[fresh] $((Get-Date).ToString('HH:mm:ss')) WARNING $($entry.Id): $memberProblem"; continue }
-        if (Test-Worker $entry.Id) { continue }
+        if (Test-Worker $entry.Id $Group) { continue }
         $outcome = Start-Window $entry.Id
         Write-Host "[fresh] $((Get-Date).ToString('HH:mm:ss')) $($entry.Id): $outcome"
     }
-    if (-not $script:adminStarted -and ($ready | Where-Object { $_.Id -eq $adminEntry.Id })) {
-        Write-Host "[fresh] $((Get-Date).ToString('HH:mm:ss')) $($adminEntry.Id) is in; starting the administrator worker"
-        Start-AdminWorker
+    if (($ready | Where-Object { $_.Id -eq $adminEntry.Id }) -and (Start-AdminWorker)) {
+        Write-Host "[fresh] $((Get-Date).ToString('HH:mm:ss')) $($adminEntry.Id) is in; administrator worker (re)started"
     }
     # A CLI is installed now, so the pool has a free model -- the assistant can answer.
-    if (-not $script:assistantStarted -and $ready.Count -gt 0) {
-        Write-Host "[fresh] $((Get-Date).ToString('HH:mm:ss')) free models are available; starting the assistant"
-        Start-AssistantWorker
+    if ($ready.Count -gt 0 -and (Start-AssistantWorker)) {
+        Write-Host "[fresh] $((Get-Date).ToString('HH:mm:ss')) free models are available; assistant worker (re)started"
     }
 }
 
@@ -615,8 +771,37 @@ if ($NoWatch) {
     exit 0
 }
 
-Write-Step "watching for newly installed CLIs every $WatchInterval seconds (Ctrl+C stops watching, running windows keep working)"
+Write-Step "watching CLIs and core services every $WatchInterval seconds (Ctrl+C stops watching, running windows keep working)"
 while ($true) {
     Start-Sleep -Seconds $WatchInterval
-    Find-NewWork
+    try {
+        if (-not (Start-CoreLoops -Quiet)) {
+            Write-Host '[fresh] WARNING: runtime/scheduler are not both up; will retry next cycle'
+        }
+        $health = Get-Json -path '/health' -timeoutSec 3
+        if (-not ($health -and $health.status)) {
+            if (Test-PythonRole 'app.main') {
+                Write-Host '[fresh] WARNING: a backend process exists but /health is not answering; not starting a second copy'
+            } else {
+                Write-Host '[fresh] backend is not answering /health; trying to start it'
+                if (-not (Start-BackendProcess 30)) { Write-Host '[fresh] WARNING: backend is still not ready; will retry next cycle' }
+            }
+        } elseif ($health.config.auth_mode -ne 'enforce') {
+            Write-Host "[fresh] WARNING: backend on $Url is running with auth_mode=$($health.config.auth_mode), not enforce"
+        }
+        if (-not (Test-Http "$OfficeUrl/api/formal/status")) {
+            if (Test-OfficeProcess) {
+                Write-Host '[fresh] WARNING: an office process exists but /api/formal/status is not answering; not starting a second copy'
+            } else {
+                Write-Host '[fresh] office is not answering /api/formal/status; trying to start it'
+                if (-not (Start-OfficeProcess)) { Write-Host '[fresh] WARNING: office is still not ready; will retry next cycle' }
+            }
+        } else {
+            $scopeProblem = Get-OfficeScopeProblem $Project $Group
+            if ($scopeProblem) { Write-Host "[fresh] WARNING: $scopeProblem" }
+        }
+        Find-NewWork
+    } catch {
+        Write-Host "[fresh] WARNING: watch cycle failed: $($_.Exception.Message)"
+    }
 }

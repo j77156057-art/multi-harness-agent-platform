@@ -110,6 +110,7 @@ def test_each_builtin_job_follows_its_own_setting(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "probe_heartbeat_seconds", 0)
     monkeypatch.setattr(settings, "archive_report_seconds", 0)
     monkeypatch.setattr(settings, "data_prune_seconds", 0)
+    monkeypatch.setattr(settings, "data_backup_seconds", 0)
     assert builtin_jobs() == (), "0 = 关掉"
 
     monkeypatch.setattr(settings, "probe_heartbeat_seconds", 21600)
@@ -129,6 +130,12 @@ def test_each_builtin_job_follows_its_own_setting(tmp_path, monkeypatch):
     (prune_job,) = builtin_jobs()
     assert prune_job.name == "data_lifecycle_prune"
     assert prune_job.every_seconds == 86400
+
+    monkeypatch.setattr(settings, "data_prune_seconds", 0)
+    monkeypatch.setattr(settings, "data_backup_seconds", 43200)
+    (backup_job,) = builtin_jobs()
+    assert backup_job.name == "data_backup"
+    assert backup_job.every_seconds == 43200
 
 
 def test_periodic_only_mode_skips_sweeps(tmp_path, monkeypatch):

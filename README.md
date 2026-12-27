@@ -209,9 +209,11 @@ README 不把“有代码”当成“已验证”。仓库中已有针对关键�
 - `backend/tests/test_runtime_driver.py`：用真实 Git 和隔离 worktree 驱动任务从 claim 到 publish/submit，而不是只手工拼数据库状态。
 - `backend/tests/test_doctor.py`：平台自建产品的 20 项单元测试——三个检查面在假数据下的结论行、退出码 0/1/2 三态、`--json` 是单个文档、读失败不降级成空数据、运行不落库也不产生 WAL 边车文件。
 - `backend/tests/test_readme_examples.py`：把上面那两条体检命令从 README 原文里抠出来**真的跑一遍**（子进程 + 临时数据目录），断言人读报告的三面结构、`--json` 的单文档约定、退出码三态，以及「体检不往数据目录里写东西」。README 的命令因此是**可执行文档**，不是抄在纸上的样子。
+- `backend/tests/test_project_creation_requests.py`：审批时把项目/群 ID 修订到既有项目/群、或另一条 pending 申请已占用的 ID 时返回 409（`project.id_conflict` / `group.id_conflict`），整个事务回滚、申请仍为 pending；并发批准只有一个成功。
 - `tools/docstate/docstate.py`：98 项机械断言，逐条核对本文件与 `docs/spec/0.3-R10.md` 的口径是否一致。
 - `cd office && npm run build`：验证前端生产构建。
 - `git diff --check`：检查提交中的空白和补丁格式问题。
+- `scripts/verify-start-fresh.ps1`（仅 Windows）：把源码复制到临时根、用目录联接复用 `.venv` / `office/node_modules`，在随机端口和守卫 PATH/HOME 下真实运行 `start-fresh.ps1`。验证从零启动（后端强制认证、项目/群、令牌、`runtime`/`scheduler`/办公室）、watch 循环发现新 CLI 后登记窗口/补成员/起 worker、逐个杀掉 scheduler/runtime/backend/office 后自愈、错项目调用被拒、幂等重跑不换 PID/密钥、人工移除的成员不会被加回，以及失败或结束后进程/端口/临时目录的清理。CI 的 Windows job 会运行它。
 
 运行后端测试：
 
@@ -287,7 +289,7 @@ npm run verify
 它比 `start-demo.ps1` 多做了「让活真的能被接手」的那一半，从零到一个能派活的平台一条命令：
 
 1. 缺依赖就先跑 `setup.ps1`；
-2. 起后端（强制认证），签操作员令牌；
+2. 准备好 `canonical.git`（`app.runtime` 从它读策略，worker 的首次领取也以它的 integration HEAD 为基线；幂等，已存在就不动），再起后端（强制认证），签操作员令牌；
 3. 建项目与分组；
 4. 登记管理员窗口并签它的令牌（适配器按**这台机器上真的装了的** CLI 选，优先 Codex）；
 5. 起让活能跑完的几个环：校验/合并 `app.runtime`、工作树回收 `app.scheduler`、管理员 worker；
@@ -341,7 +343,7 @@ npm run verify
 | `.\start-demo.ps1` | 后端 `auth_mode=enforce`、两个令牌、项目与分组、`canonical.git`、界面全部就绪；`/api/formal/status` 返回 `configured:true, connected:true` |
 | 数据放在哪 | 全部在这个克隆里：`data\state.db`（首次启动自动建）、`wt\`（工作树根）、`data\*.key`（令牌，不进仓库） |
 
-没有预先存在的令牌、数据库或仓库：`data\`、`wt\` 由后端自己创建，`canonical.git` 由 `start-demo.ps1`（以及正式模式/worker 启动时）创建。产品代码里没有写死的本机路径。
+没有预先存在的令牌、数据库或仓库：`data\`、`wt\` 由后端自己创建，`canonical.git` 由 `start-demo.ps1`、`start-fresh.ps1`（以及正式模式/worker 启动时）幂等创建。产品代码里没有写死的本机路径。
 
 
 ### Windows 正式 Harness 模式
@@ -577,8 +579,9 @@ python -m app.adapter.formal_worker --url http://127.0.0.1:8848 `
 ### 项目成员与长消息
 
 - 项目成员按群持久化在 `group_members`（迁移 034/035）：`GET/POST/DELETE /api/v1/groups/{group_id}/members` 维护，`GET /api/v1/projects` 直接带 `group_ids` / `group_id` / `members`。升级时会把任务执行人、被指派人和已登记的 harness 审查者回填为成员；平台助手与配置的管理员主体不作为普通成员返回。
-- Agent Office 大厅以平台 `/projects` 为事实源：空项目、换浏览器不会丢成员；新建项目时勾选的成员会写入平台，左栏「其它 N 个登记窗口未加入本项目」点开可以把已有窗口加入，成员窗口详情里可以「移出这个项目」，变更通过网关的 `POST/DELETE /api/formal/members` 落到当前 `X-Office-Group` 对应的群。移除成员只解除成员关系，不会自动停止正在跑的 worker。
-- 开工向导里选中的执行成员在提交目标时也会写入成员表；`start-fresh.ps1` 自动登记的窗口同样会记入当前项目。
+- Agent Office 大厅以平台 `/projects` 为事实源：空项目、换浏览器不会丢成员；新建项目时勾选的成员会写入平台，左栏「其它 N 个登记窗口未加入本项目」点开可以把已有窗口加入，成员窗口详情里可以「移出这个项目」，变更通过网关的 `POST/DELETE /api/formal/members` 落到当前 `X-Office-Group` 对应的群。
+- **成员名册也是准入表**（2026-12-28 起）：群一旦有 `group_members` 行，非成员窗口不能再领活、claim/submit 评审，心跳/提交等 owner 写入也会被拒（403/`claim.harness_ineligible:not_in_group`）；管理员窗口（`AP_ADMIN_SUBJECTS`）与人类评审豁免。没有成员行的老项目/测试群保持不限制。角色 `role` 目前只是名册标签，管理员身份仍由 token 策略与 `AP_ADMIN_SUBJECTS` 决定。移除成员不会杀掉已起的 worker，仍需用停窗口/停止供给来结束它。
+- 开工向导里选中的执行成员在提交目标时也会写入成员表；`start-fresh.ps1` 自动登记的窗口同样会记入当前项目，且 watch 循环只在新窗口首次出现时补成员，不会把人工移除的成员每分钟加回去。
 - 同名项目按 `project_id` 区分：本机历史优先按平台项目 id 匹配，只有没有平台 id 的旧本地记录才回退按名称；旧任务只在名称唯一时并入对应项目。
 - 群聊 / 私聊按 `since_seq` 游标分页（每页最多 500 条，返回 `messages / next_seq / has_more`）。Office、管理员/助手 worker、助手记忆与 `app.cli log` 都会翻页读完；定向消息可见性在 SQL 层过滤，不再占满页额导致游标卡死。手工调用时把返回的 `next_seq` 作为下一页 `since_seq`。
 
@@ -631,14 +634,16 @@ site/                 对外展示的静态单页站点（index.html + 录屏资
 cd backend
 python scripts/data_lifecycle.py inventory
 python scripts/data_lifecycle.py backup
+python scripts/data_lifecycle.py restore data/backups/20261216-120000 --target-dir data/restore/20261216-120000
 python scripts/data_lifecycle.py prune --trace-days 30 --key-days 7
 ```
 
-- 备份：用 SQLite 在线 backup API 导出 `state.db`，并复制 `data/archives/` 与 `data/assistant/` 到 `data/backups/<时间戳>/`，写 `manifest.json`。`*.key` 是凭据，可由 `python -m app.auth issue` 重签，默认不复制进备份。
+- 备份：用 SQLite 在线 backup API 导出 `state.db`，并复制 `data/archives/` 与 `data/assistant/` 到 `data/backups/<时间戳>/`，写 `manifest.json`。备份完成会跑 `PRAGMA integrity_check` 并记录 `state.db` 的 SHA-256；半截备份会清理并抛错。scheduler periodic 的 `data_backup` 默认每天自动做一次（`AP_DATA_BACKUP_SECONDS=0` 关），只保留最近 `AP_DATA_BACKUP_KEEP`（默认 7）份时间戳目录。`*.key` 是凭据，不复制进备份；可由 `python -m app.auth issue ... --rotate` 重签并吊销旧 token。
+- 恢复：`restore` 先校验 manifest、SHA-256 与数据库完整性，再把备份展开到一个**新的空目录**（默认 `data/restore/<备份名>`），不直接覆盖线上数据；切换前先停服务，切好后再启动。备份不含 `*.key`，若当前 key 对应的 token 不在旧库里，需要在恢复后的库上重签并重启 worker。
 - 清理（scheduler periodic 的 `data_lifecycle_prune`，默认每天一次，`AP_DATA_PRUNE_SECONDS=0` 可关；只作用于当前 `state.db` 所在的数据目录，不会按 `AP_DATA_DIR` 去删另一处）：
   - `data/assistant/trace/run-*.jsonl` 超过 `AP_ASSISTANT_TRACE_KEEP_DAYS`（默认 30 天）删除；
   - `data/assistant/live/<group>.json` 对应群已不存在时删除；
-  - `data/*.key` 只删除「凭据表里完全查不到」或「已吊销且超过保留期」的孤儿文件，仍有效的凭据文件不动。
+  - `data/*.key` 逐文件重查凭据表并带 mtime 宽限期：仍有效的凭据文件绝不碰；已吊销或表里查不到的文件必须同时存在超过 `key_keep_days` 才删，清理期间刚签发的新 key 不会被误删。
 - 回收站到期清理项目（`data_lifecycle_prune` 之外由 `sweep_project_trash` 触发）时，会连同该项目的群、成员记录、任务与尝试一起清掉；`assistant/trace` 中属于该项目群的 trace 与 `assistant/live/<group>.json` 会移到 `data/archives/purged-projects/<project_id>/` 留档并写 manifest；已合入的仓库分支与 `task_events` 仍保留为审计事实，未合入 worktree 由 worktree 回收 sweep 清理。
 
 ## 设计要点

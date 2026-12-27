@@ -2,8 +2,15 @@ import {defineConfig} from 'vite';
 import {formalGatewayPlugin} from './server/formal-dispatch-gateway.mjs';
 import {harnessGatewayPlugin} from './server/harness-gateway.mjs';
 
+// Node dependencies may be shared through a junction (the start-fresh E2E does
+// this), so the optimized-deps cache must not live in the shared node_modules.
+// start-fresh points this at its own data directory; a normal `start-office`
+// leaves it unset and keeps Vite's default node_modules/.vite.
+const viteCacheDir = String(process.env.OFFICE_VITE_CACHE_DIR || '').trim();
+
 // These server-only variables deliberately have NO VITE_ prefix.
 export default defineConfig({
+  ...(viteCacheDir ? {cacheDir: viteCacheDir} : {}),
   // The office checkout may be reached through a junction; Vite dev resolves the
   // real path, which then sits outside the served root and every module fails
   // to load. Keeping symlinks as written serves the files under the configured

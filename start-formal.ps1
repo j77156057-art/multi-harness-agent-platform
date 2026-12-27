@@ -47,7 +47,7 @@ foreach ($name in $tokenNames) {
     Write-Host "[credential] $name has no usable token; issuing one..."
     Push-Location $backendDir
     try {
-        $issued = & $python -m app.auth issue --type harness --id $name --label 'start-formal' 2>&1
+        $issued = & $python -m app.auth issue --type harness --id $name --label 'start-formal' --rotate 2>&1
         $issueCode = $LASTEXITCODE
     } finally {
         Pop-Location
@@ -268,7 +268,7 @@ if (-not $assistantUsable) {
     $parsed = $null
     Push-Location $backend
     try {
-        $issued = & $python -m app.auth issue --type harness --id office-assistant --label 'start-formal' 2>&1
+        $issued = & $python -m app.auth issue --type harness --id office-assistant --label 'start-formal' --rotate 2>&1
         $issueCode = $LASTEXITCODE
     } finally {
         Pop-Location

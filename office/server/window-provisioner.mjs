@@ -17,8 +17,10 @@ import {execFile, spawn} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {promisify} from 'node:util';
+import {createKeyedLock, probeFoundNothing} from './provision-lock.mjs';
 
 const execFileAsync = promisify(execFile);
+const PROBE_FAILED = '无法确认已有 worker 是否在运行（进程探测失败），未启动新 worker；请稍后重试';
 
 // 一个窗口 id：与平台注册表同一种形状，且不许带路径分隔符。
 const WINDOW_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
@@ -70,6 +72,7 @@ export function createWindowProvisioner({
   // 办公室里这一轮起了哪些（key = `${harnessId}@${group}`，pid 留着方便停）。
   // 跨重启不保留：进程活不活由探测命令行判断，这个表只用来"停我自己起的"。
   const started = new Map();
+  const withKeyLock = createKeyedLock();
   const killProcess = _deps.kill || ((pid) => process.kill(pid));
 
   const keyFileFor = (harnessId) => path.join(data, `${harnessId}.key`);
@@ -89,15 +92,24 @@ export function createWindowProvisioner({
   /// 漏了就会给同一个群起第二个 worker —— 两个 worker 抢一条活，比没有更糟。
   /// 判据是命令行里的 `--harness-id <这个窗口>`（精确匹配）与 `--group <群>`。
   async function probeWorkers(harnessId) {
-    if (_deps.probeWorkers) return _deps.probeWorkers(harnessId);
+    if (_deps.probeWorkers) {
+      try {
+        return await _deps.probeWorkers(harnessId);
+      } catch {
+        throw fail(503, PROBE_FAILED);
+      }
+    }
     if (process.platform !== 'win32') {
       try {
         const {stdout} = await execFileAsync('pgrep', ['-af', '--', '--harness-id'], {
           timeout: 5000,
         });
         return parseWorkerProcesses(stdout, harnessId);
-      } catch {
-        return []; // pgrep 没找到会以 1 退出
+      } catch (error) {
+        // Only exit code 1 (no matching process) is a safe empty answer. A
+        // timeout/permission/missing-pgrep failure must not become a second worker.
+        if (probeFoundNothing(error)) return [];
+        throw fail(503, PROBE_FAILED);
       }
     }
     const script =
@@ -112,8 +124,10 @@ export function createWindowProvisioner({
       );
       return parseWorkerProcesses(stdout, harnessId);
     } catch {
-      // 问不出来就当作"没有在跑"：宁可多起一个也要让人能开工，但结果里会写明。
-      return [];
+      // "Could not ask" is not "no worker is running". Starting another one on
+      // a guess gives two workers the same queue; fail closed and let the caller
+      // retry when the process table is readable again.
+      throw fail(503, PROBE_FAILED);
     }
   }
 
@@ -123,7 +137,7 @@ export function createWindowProvisioner({
     try {
       ({stdout} = await execFileAsync(
         pythonExe,
-        ['-m', 'app.auth', 'issue', '--type', 'harness', '--id', harnessId, '--label', '办公室新增'],
+        ['-m', 'app.auth', 'issue', '--type', 'harness', '--id', harnessId, '--label', '办公室新增', '--rotate'],
         {cwd: path.join(root, 'backend'), timeout: 60000, windowsHide: true},
       ));
     } catch (error) {
@@ -182,44 +196,48 @@ export function createWindowProvisioner({
       if (!WINDOW_ID.test(id)) throw fail(400, 'invalid_harness_id');
       const wanted = String(targetGroup || group || '');
       if (!wanted) throw fail(400, 'invalid_group');
-      const existing = await probeWorkers(id);
-      const same = existing.find((item) => item.group === wanted);
-      if (same) {
+      // Probe + spawn is one critical section per (window, group). Without it
+      // two concurrent clicks both see "no worker" and both spawn one.
+      return withKeyLock(`${id}@${wanted}`, async () => {
+        const existing = await probeWorkers(id);
+        const same = existing.find((item) => item.group === wanted);
+        if (same) {
+          return {
+            harness_id: id,
+            started: false,
+            group: wanted,
+            pid: same.pid || undefined,
+            reason: '这个窗口在这个群已经有一个 worker 在跑',
+          };
+        }
+        const notes = [];
+        const otherGroups = existing.map((item) => item.group).filter(Boolean);
+        if (otherGroups.length) {
+          notes.push(`这个窗口还在为 ${otherGroups.join('、')} 干活；每个群各有一个 worker`);
+        }
+        let credential = 'reused';
+        if (!readKey(id)) {
+          await issueCredential(id);
+          credential = 'issued';
+          notes.push('已签发平台凭据');
+        }
+        let pid;
+        try {
+          pid = spawnWorker(id, wanted);
+        } catch (error) {
+          throw fail(503, `${notes.join('；')}${notes.length ? '；' : ''}${error.message}`);
+        }
+        started.set(`${id}@${wanted}`, pid);
+        notes.push(`已为这个群启动 worker（pid ${pid}）`);
         return {
           harness_id: id,
-          started: false,
+          started: true,
+          pid,
           group: wanted,
-          pid: same.pid || undefined,
-          reason: '这个窗口在这个群已经有一个 worker 在跑',
+          credential,
+          note: notes.join('；') + '。它接到活时平台会给它开自己的工作树。',
         };
-      }
-      const notes = [];
-      const otherGroups = existing.map((item) => item.group).filter(Boolean);
-      if (otherGroups.length) {
-        notes.push(`这个窗口还在为 ${otherGroups.join('、')} 干活；每个群各有一个 worker`);
-      }
-      let credential = 'reused';
-      if (!readKey(id)) {
-        await issueCredential(id);
-        credential = 'issued';
-        notes.push('已签发平台凭据');
-      }
-      let pid;
-      try {
-        pid = spawnWorker(id, wanted);
-      } catch (error) {
-        throw fail(503, `${notes.join('；')}${notes.length ? '；' : ''}${error.message}`);
-      }
-      started.set(`${id}@${wanted}`, pid);
-      notes.push(`已为这个群启动 worker（pid ${pid}）`);
-      return {
-        harness_id: id,
-        started: true,
-        pid,
-        group: wanted,
-        credential,
-        note: notes.join('；') + '。它接到活时平台会给它开自己的工作树。',
-      };
+      });
     },
 
     /**

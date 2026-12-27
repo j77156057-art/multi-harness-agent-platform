@@ -184,6 +184,41 @@ export function createFormalGateway(config={}){
   const adminEnabled=Boolean(config.adminTokenFile);
   const memberEnabled=Boolean(config.memberTokenFile);
   const json=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data));};
+  // Project creation is three platform calls (project -> primary group ->
+  // members). Same-key concurrent callers share one execution; successes are
+  // cached briefly so a retry after a lost response returns the same project
+  // instead of creating a second one. Failed attempts are not cached.
+  const projectCreateCache=new Map();
+  const projectCreateInFlight=new Map();
+  const PROJECT_CREATE_CACHE_MS=10*60*1000;
+  async function createProjectIdempotent(key,fingerprint,work){
+    if(!key)return work();
+    const now=Date.now();
+    for(const [cachedKey,item] of projectCreateCache){if(item.expiresAt<=now)projectCreateCache.delete(cachedKey);}
+    const cached=projectCreateCache.get(key);
+    if(cached){
+      if(cached.fingerprint!==fingerprint)throw fail(409,'idempotency_conflict');
+      return cached.result;
+    }
+    const pending=projectCreateInFlight.get(key);
+    if(pending){
+      if(pending.fingerprint!==fingerprint)throw fail(409,'idempotency_conflict');
+      return pending.promise;
+    }
+    const promise=(async()=>{
+      try{
+        const result=await work();
+        if(result.status>=200&&result.status<300){
+          projectCreateCache.set(key,{fingerprint,result,expiresAt:Date.now()+PROJECT_CREATE_CACHE_MS});
+        }
+        return result;
+      }finally{
+        projectCreateInFlight.delete(key);
+      }
+    })();
+    projectCreateInFlight.set(key,{fingerprint,promise});
+    return promise;
+  }
   // One credential rescue helper: a file path is any string that is not already
   // a token, so both shapes work and a mis-typed `[object Object]` fails loudly
   // instead of silently becoming a path.
@@ -1065,26 +1100,51 @@ export function createFormalGateway(config={}){
         const requestedMembers=Array.isArray(body&&body.members)
           ? [...new Set(body.members.map(id=>String(id||'').trim()).filter(Boolean))] : [];
         if(requestedMembers.length>100||requestedMembers.some(id=>!ident(id)))throw fail(400,'invalid_project_members');
-        const projectId='proj-'+crypto.randomUUID().replace(/-/g,'').slice(0,12);
-        const created=await callRaw('/projects','POST',{project_id:projectId,name});
-        if(created.status>=400){json(res,created.status,created.data);return true;}
-        // 每个项目自带一个群：平台上的任务、消息都挂在群上，没有群的项目什么都干不了。
-        const groupId=projectId+'-g1';
-        const group=await callRaw('/projects/'+encodeURIComponent(projectId)+'/groups','POST',{group_id:groupId,name:name+' · 主群'});
-        if(group.status>=400){
-          // 群没建起来：项目留着没用，但也不删（删是破坏性动作）——照实说出来。
-          json(res,group.status,{error:{code:'project_group_failed',message:'项目建好了，但它的群没建起来：'+(group.data?.error?.message||''),details:{project_id:projectId}}});
-          return true;
+        const idemHeader=req.headers['x-office-idempotency-key'];
+        let idemKey=null;
+        if(idemHeader!==undefined){
+          idemKey=String(idemHeader);
+          if(!/^[A-Za-z0-9._:-]{8,100}$/.test(idemKey))throw fail(400,'invalid_idempotency_key');
         }
-        // 成员关系持久化到平台（不再只活在浏览器 localStorage）：空项目也能记住谁属于它。
-        const failedMembers=[];
-        for(const harnessId of requestedMembers){
+        const fingerprint=JSON.stringify({name,members:requestedMembers});
+        const result=await createProjectIdempotent(idemKey,fingerprint,async()=>{
+          const projectId='proj-'+crypto.randomUUID().replace(/-/g,'').slice(0,12);
+          const created=await callRaw('/projects','POST',{project_id:projectId,name});
+          if(created.status>=400)return {status:created.status,data:created.data};
+          // 每个项目自带一个群：平台上的任务、消息都挂在群上，没有群的项目什么都干不了。
+          const groupId=projectId+'-g1';
+          let group;
           try{
-            const added=await callRaw('/groups/'+encodeURIComponent(groupId)+'/members','POST',{harness_id:harnessId});
-            if(added.status>=400) failedMembers.push(harnessId);
-          }catch{ failedMembers.push(harnessId); }
-        }
-        json(res,200,{project_id:projectId,group_id:groupId,name,members:requestedMembers.filter(id=>!failedMembers.includes(id)),failed_members:failedMembers});return true;
+            group=await callRaw('/projects/'+encodeURIComponent(projectId)+'/groups','POST',{group_id:groupId,name:name+' · 主群'});
+          }catch(error){
+            group={status:error.status||503,ok:false,data:{error:{message:String(error.message||error)}}};
+          }
+          if(group.status>=400){
+            // 群没建起来：这个项目干不了活。尽力把半成品移进回收站（不物理删），
+            // 失败就照实说；否则它会以“没有群的项目”留在大厅里，没有修复入口。
+            let cleanup;
+            try{
+              const trashed=await callRaw('/projects/'+encodeURIComponent(projectId)+'/trash','POST');
+              cleanup=trashed.ok?{ok:true,status:trashed.status}:{ok:false,status:trashed.status,error:String(trashed.data?.error?.message||trashed.data?.error||'')};
+            }catch(error){
+              cleanup={ok:false,error:String(error.message||error)};
+            }
+            const cleanupText=cleanup.ok===true
+              ? '，已把这次半成品项目移入回收站'
+              : '，而且清理半成品项目也失败了（'+(cleanup.error||('HTTP '+(cleanup.status||'?')))+'；项目 id '+projectId+'）';
+            return {status:group.status,data:{error:{code:'project_group_failed',message:'项目没建成：主群创建失败（'+(group.data?.error?.message||'')+'）'+cleanupText},details:{project_id:projectId,cleanup}}};
+          }
+          // 成员关系持久化到平台（不再只活在浏览器 localStorage）：空项目也能记住谁属于它。
+          const failedMembers=[];
+          for(const harnessId of requestedMembers){
+            try{
+              const added=await callRaw('/groups/'+encodeURIComponent(groupId)+'/members','POST',{harness_id:harnessId});
+              if(added.status>=400) failedMembers.push(harnessId);
+            }catch{ failedMembers.push(harnessId); }
+          }
+          return {status:200,data:{project_id:projectId,group_id:groupId,name,members:requestedMembers.filter(id=>!failedMembers.includes(id)),failed_members:failedMembers}};
+        });
+        json(res,result.status,result.data);return true;
       }
       if(req.method==='POST'&&/^\/projects\/[A-Za-z0-9_-]{1,120}\/(rename|trash|restore)$/.test(route)){
         // 改名只改给人看的名字（id 不动）；移除 = 进回收站，一周内可找回。
@@ -1259,6 +1319,13 @@ export function createFormalGateway(config={}){
         // 办公室会以为「池子是空的」。
         const pool=await call('/pool/status',undefined,config.adminTokenFile,undefined,30000);
         json(res,200,pool);return true;
+      }
+      if(req.method==='GET'&&route==='/pool/usage'){
+        // 运行观测页只要用量与小时桶：不调 /pool/status，免得为了一张图表每次
+        // 刷新都重新做名册发现、余额探测与声明清单。
+        if([...url.searchParams.keys()].length)throw fail(400,'unexpected_query');
+        const usage=await call('/pool/usage',undefined,config.adminTokenFile,undefined,15000);
+        json(res,200,usage);return true;
       }
       if(req.method==='POST'&&route==='/pool/declaration'){
         // 人给「CLI 自己说它能用」的模型定档：免费还是收费由人说了算。平台写进

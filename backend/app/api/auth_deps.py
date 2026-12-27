@@ -26,6 +26,7 @@ from app.config import settings
 from app.db.connection import Database
 from app.events.store import EventStore
 from app.git.branch import BranchNameError, parse_branch
+from app.group_roster import harness_allowed_in_group
 
 
 def _database(request: Request) -> Database:
@@ -165,7 +166,7 @@ def bind_task_owner(
     """Owner-scoped verbs: the token's subject must be the task's owner."""
     if principal is None:
         return
-    rows = database.read("SELECT owner FROM tasks WHERE task_id = ?", (task_id,))
+    rows = database.read("SELECT owner, group_id FROM tasks WHERE task_id = ?", (task_id,))
     owner = None if not rows else rows[0]["owner"]
     if owner is None or str(owner) != principal.subject_id:
         _refuse(
@@ -177,6 +178,25 @@ def bind_task_owner(
             status=403,
             code="auth.permission_denied",
         )
+    if principal.subject_type == "harness" and rows:
+        with database.connect() as conn:
+            allowed = harness_allowed_in_group(
+                conn,
+                group_id=str(rows[0]["group_id"] or ""),
+                harness_id=principal.subject_id,
+            )
+        if not allowed:
+            # Removing a member must stop its next guarded owner action
+            # (heartbeat, start, submit, ...), not just hide it from the list.
+            _refuse(
+                database=database,
+                request=request,
+                principal=principal,
+                key=key,
+                reason="not_group_member",
+                status=403,
+                code="auth.permission_denied",
+            )
 
 
 def bind_branch_subject(

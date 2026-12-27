@@ -106,7 +106,7 @@ function Ensure-Token([string]$path, [string]$type, [string]$id) {
     }
     Push-Location $backend
     try {
-        $out = & $python -m app.auth issue --type $type --id $id --label 'local demo' 2>&1
+        $out = & $python -m app.auth issue --type $type --id $id --label 'local demo' --rotate 2>&1
     } finally {
         Pop-Location
     }

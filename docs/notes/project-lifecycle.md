@@ -138,6 +138,18 @@ SQLite 直接拒掉、整个事务回滚。所以表顺序照 `PRAGMA foreign_ke
 allocation_decisions → applications` —— 写成"先删轮次"在**没有申请数据**的库上完全看不出问题，
 在真有申请的库上一删就炸。这条有测试钉着（见 §5 的 `foreign_key_check` 那条）。
 
+### 3.2 到期清理前的在途载体闸门
+
+2026-12-28 补：`purge_due_projects_detailed` 在删每个项目前检查是否还有在途载体 ——
+未释放租约、`verifying` 任务或 queued/running 的 `verify_jobs`、未过期（或无截止时间）的
+`claimed` review、`merging` 任务，以及未收口的 `side_effect_intents`。命中任一就跳过，
+并在报告的 `skipped[].reason` 里写明是哪几类载体。只查 `leases` 会在评审/校验/合入中途
+删掉项目（提交时开发租约已经释放）。
+
+停在 `ready`、`awaiting_review`（没有活跃 review claim）等状态、没人正在上面干活的
+任务不算在途，仍按 7 天口径清掉。`sweep_review_lease` 等清扫在本轮 `project_trash` 之前
+运行，所以过期的 review claim 会先变成 `expired`，不会长期挡住清理。
+
 ## 4. 界面上的样子
 
 - 项目卡：`进入 / 改名 / 移除`（改名只在有 `platformProjectId` 的卡上出现）；

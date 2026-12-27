@@ -203,7 +203,7 @@ const server = http.createServer((req, res) => {
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 
-async function openPage(browser, { viewState = null, activeProject = null } = {}) {
+async function openPage(browser, { viewState = null, activeProject = null, routeHook = null } = {}) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 1100 } });
   const page = await context.newPage();
   const errors = [];
@@ -212,6 +212,7 @@ async function openPage(browser, { viewState = null, activeProject = null } = {}
     const request = route.request();
     const url = new URL(request.url());
     const group = String(request.headers()['x-office-group'] || '');
+    if (routeHook) await routeHook({ url, group, method: request.method() });
     const [status, payload] = payloadFor(
       url.pathname.replace('/api/formal', ''),
       group,
@@ -380,6 +381,52 @@ try {
       assert.equal(await page.locator('.outputs-words').count(), 0, '旧输出已清掉');
       assert.deepEqual(errors, [], '页面没有报错');
     } finally {
+      await context.close();
+    }
+  }
+
+  // ---------------- 4. 切项目时旧刷新还在途：B 不能等 15 秒定时器 ----------------
+  {
+    let holdTasks = true;
+    let releaseA;
+    let aTasksStarted;
+    const gateA = new Promise((resolve) => { releaseA = resolve; });
+    const aTasksSeen = new Promise((resolve) => { aTasksStarted = resolve; });
+    const { context, page, errors } = await openPage(browser, {
+      routeHook: async ({ url, group }) => {
+        if (holdTasks && url.pathname.endsWith('/tasks') && group === 'group-a') {
+          aTasksStarted();
+          await gateA;
+        }
+      },
+    });
+    try {
+      await openCard(page, PROJECT_A.name);
+      await Promise.race([
+        aTasksSeen,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('A 的 /tasks 请求没有发出')), 15000)),
+      ]);
+      await backToLobby(page);
+      await openCard(page, PROJECT_B.name);
+      await page.waitForFunction(
+        () => String(document.querySelector('#aoScope')?.textContent || '').includes('项目 B'),
+        null,
+        { timeout: 10000 },
+      );
+      // A 的刷新还压在 /tasks 上时，B 已经打开。放行 A 后，B 必须很快拿到自己的任务，
+      // 而不是把 A 的在途 Promise 当成 B 的刷新、等到下一个 15 秒轮询。
+      holdTasks = false;
+      releaseA();
+      await page.waitForFunction(
+        () => document.querySelector('#aoWorkspace')?.innerText.includes('任务乙'),
+        null,
+        { timeout: 5000 },
+      );
+      const workspaceText = await page.locator('#aoWorkspace').innerText();
+      assert.ok(!workspaceText.includes('任务甲'), 'B 项目里不能出现 A 的任务');
+      assert.deepEqual(errors, [], '页面没有报错');
+    } finally {
+      releaseA();
       await context.close();
     }
   }

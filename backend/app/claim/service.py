@@ -22,6 +22,7 @@ import json
 import shutil
 import sqlite3
 import sys
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -41,10 +42,12 @@ from app.db.connection import Database
 from app.events.store import EventStore
 from app.git.repo import CanonicalRepo, run_git
 from app.git.worktree import worktree_capacity
+from app.group_roster import harness_allowed_in_group
 from app.lease.service import (
     LeaseGrant,
+    active_development_leases,
     grant_lease,
-    parse_iso,
+    lease_is_live,
     reissue_lease_token,
     release_attempt_resources,
     utc_now,
@@ -278,6 +281,16 @@ class ClaimService:
             return "wrong_target", None
         if (item.get("require_human_assign") or task["require_human_assign"]) and not targets:
             return "assignment_required", None
+        # With a roster, only its windows may take work in this group. Legacy
+        # groups with no group_members rows stay unrestricted; administrator
+        # windows are exempt because AP_ADMIN_SUBJECTS is the admin authority.
+        if not harness_allowed_in_group(
+            conn,
+            group_id=str(task["group_id"]),
+            harness_id=harness_id,
+            allow_admin=True,
+        ):
+            return "not_in_group", None
         row = conn.execute(
             "SELECT * FROM harnesses WHERE harness_id = ? AND removed_at IS NULL",
             (harness_id,),
@@ -310,10 +323,7 @@ class ClaimService:
                 and probe["degraded"]
             ):
                 return "probe_degraded", None
-            running = conn.execute(
-                "SELECT COUNT(*) FROM leases WHERE owner = ? AND kind = 'development' AND released_at IS NULL AND lease_until > ?",
-                (harness_id, utc_now().isoformat()),
-            ).fetchone()[0]
+            running = len(active_development_leases(conn, owner=harness_id))
             if running >= registration["max_parallel_tasks"]:
                 return "parallel_limit", None
         return None, str(row["registration_version"])
@@ -420,7 +430,7 @@ class ClaimService:
         rows = conn.execute(
             "SELECT tc.task_id, tc.attempt_id, tc.owner, tc.release_reason,"
             "       ta.attempt_no, ta.fencing_epoch, ta.base_commit, ta.base_locked_seq,"
-            "       l.lease_id, l.lease_until,"
+            "       l.lease_id, l.lease_until, l.grant_wall, l.grant_mono, l.boot_id,"
             "       (SELECT w.path FROM workspaces w"
             "         WHERE w.attempt_id = tc.attempt_id AND w.status = 'active'"
             "         ORDER BY w.rowid DESC LIMIT 1) AS worktree_path"
@@ -458,7 +468,7 @@ class ClaimService:
                 reissue_tokens
                 and outcome == OUTCOME_CLAIMED
                 and row["lease_id"] is not None
-                and parse_iso(str(row["lease_until"])) > utc_now()
+                and lease_is_live(row)
             ):
                 # Only the hash is stored, so a replay cannot hand the original
                 # token back -- it mints a new one instead. An expired lease is
@@ -759,7 +769,12 @@ class ClaimService:
         # before any state is written so a full cap leaves no owner/attempt/lease
         # behind.  A first claim parks in ``queued`` with the same shape as the
         # admin capacity report; a revision has no queued edge and is refused.
-        capacity = worktree_capacity(conn, now=moment, limit=settings.concurrent_worktree)
+        capacity = worktree_capacity(
+            conn,
+            now=moment,
+            monotonic_now=time.monotonic(),
+            limit=settings.concurrent_worktree,
+        )
         if capacity["at_capacity"]:
             if required_attempt_id is None:
                 return self._defer(
@@ -1084,7 +1099,12 @@ class ClaimService:
         if self._resource_blocker(conn, resources, moment) is not None:
             return None
         if queue_reason == QUEUE_REASON_WORKTREE:
-            capacity = worktree_capacity(conn, now=moment, limit=settings.concurrent_worktree)
+            capacity = worktree_capacity(
+                conn,
+                now=moment,
+                monotonic_now=time.monotonic(),
+                limit=settings.concurrent_worktree,
+            )
             if capacity["at_capacity"]:
                 return None
 

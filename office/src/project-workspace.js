@@ -10,8 +10,11 @@ import {
   duplicateNameCounts,
   findLocalProjectForPlatform,
   localProjectPatchFromPlatform,
+  localProjectReconcileTargets,
   mergePlatformProjects,
+  platformProjectMembership,
   projectLabelWithId,
+  reconcileLocalProjects,
   visiblePlatformProjects,
 } from './project-matching.js';
 const clone = value => structuredClone(value);
@@ -26,10 +29,37 @@ const lobbyResponse = (url, options = {}) =>
     prefetchError: String((error && error.message) || error),
   }));
 
+// 平台项目列表（含回收站）的唯一读取入口：预取与对账前的确认请求走同一份错误口径。
+const readFormalProjects = () => lobbyResponse('/api/formal/projects?include_trashed=1');
+
+/**
+ * 严格读取 `/projects` 的返回：只有 HTTP 2xx、JSON 是对象且含 `projects` 数组
+ * （行结构也合法）才算“平台明确返回了列表”。其余一律是读取失败——调用方据此
+ * 保留本地历史与原有平台列表，并把失败当成“没有项目”会误删入口。
+ */
+async function readFormalProjectsResponse(response) {
+  if (!response) return { ok: false, reason: '网络错误或预取失败' };
+  if (response.prefetchError) return { ok: false, reason: `网络错误（${response.prefetchError}）` };
+  if (!response.ok) return { ok: false, reason: `HTTP ${response.status || 0}` };
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    return { ok: false, reason: '响应不是有效 JSON' };
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.projects)) {
+    return { ok: false, reason: '响应缺少 projects 数组' };
+  }
+  if (!platformProjectMembership(data.projects)) {
+    return { ok: false, reason: 'projects 列表格式无效' };
+  }
+  return { ok: true, rows: data.projects };
+}
+
 export function prefetchLobbyData() {
   return {
     recoverable: Promise.all([
-      formal('/api/formal/projects?include_trashed=1', { cache: 'no-store' }).catch(() => null),
+      readFormalProjects(),
       lobbyResponse('/api/formal/tasks?basic=1'),
     ]),
     repoRelay: lobbyResponse('/api/formal/relay/overview'),
@@ -110,8 +140,15 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [], initi
   }
   // 回收站：移除了但还能找回的平台项目（7 天）。读不到就是空，不编。
   let trashed = [];
+  // 最近一次明确成功的平台 **有效** 项目行：后续读取失败时保留它，不把“读失败”
+  // 当成“平台没有项目”。
+  let platformProjectRows = [];
   let state_trashError = '';
   let platformError = '';
+  // 最近一次成功对账移除的陈旧入口提示；下一次成功加载按新结果更新/清除。
+  let reconcileNotice = '';
+  // 每次 loadRecoverableProject 的序号：只允许最新一轮写入平台/本地数据。
+  let lobbyLoadSeq = 0;
   // 大厅首屏三段异步内容（本机历史/仓库项目、平台项目、工具清单）各自加载；
   // 数据未到之前用与成品同高的占位，不先闪「还没有项目」再把页面推下去。
   let projectDataLoaded = false;
@@ -121,6 +158,18 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [], initi
   // 新项目建好后，哪些成员**没能在新项目的群里起起来**。起不起来的窗口领不到
   // 这个群的活 —— 界面不说，人就只会看到「任务派出去没人领」。
   let memberStartError = '';
+  // 建项目是多步写（项目 → 主群 → 成员 → worker）；一次只允许一笔在途，
+  // 并且用同一个幂等键重试同一笔，避免双击变成两个平台项目。
+  let createBusy = false;
+  let createKey = '';
+  function newCreateKey() {
+    try {
+      if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+        return globalThis.crypto.randomUUID();
+      }
+    } catch {}
+    return `create-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
   if (!projects.some(project => project.id === activeId)) activeId = null;
   const persistProjects = () => {
     try {
@@ -181,8 +230,10 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [], initi
     if (storedProjectsBroken) {
       errors.push('项目历史读不出来（原文已留在 agent-office.projects.v1.bak，没有被覆盖）');
     }
-    lobbyError.hidden = errors.length === 0;
-    lobbyError.textContent = errors.join('；');
+    const messages = [...errors];
+    if (reconcileNotice) messages.push(reconcileNotice);
+    lobbyError.hidden = messages.length === 0;
+    lobbyError.textContent = messages.join('；');
   }
   const reviewInstance = location.port === '4176' || new URLSearchParams(location.search).get('mode') === 'review';
   if (reviewInstance) {
@@ -447,32 +498,82 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [], initi
   }
 
   async function loadRecoverableProject() {
+    const requestSeq = ++lobbyLoadSeq;
     try {
       const pending = takePrefetchedLobby('recoverable');
       const [projectsResponse, response] = pending
         ? await pending
         : await Promise.all([
             // 有效项目与回收站共享一次请求，大厅启动时不再打两次 /projects。
-            formal('/api/formal/projects?include_trashed=1', {cache: 'no-store'}).catch(() => null),
+            readFormalProjects(),
             // 大厅只需要任务归属与计数；basic=1 让网关跳过逐条验收/校验扇出。
             formal('/api/formal/tasks?basic=1', {cache: 'no-store'}),
           ]);
+      if (requestSeq !== lobbyLoadSeq) return;
       if (!response || response.prefetchError) {
-        throw new Error(`平台项目读取失败：${response?.prefetchError || '网络错误'}`);
+        throw new Error(`任务读取失败：${response?.prefetchError || '网络错误'}`);
       }
-      if (!response.ok) throw new Error(`平台项目读取失败（HTTP ${response.status}）`);
-      const data = await response.json();
-      platformError = '';
-      const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
-      let platformRows = [];
-      if (projectsResponse && projectsResponse.ok) {
-        const projectsData = await projectsResponse.json().catch(() => ({}));
-        const allProjects = Array.isArray(projectsData?.projects) ? projectsData.projects : [];
-        platformRows = allProjects.filter((row) => row && !row.trashed_at);
-        trashed = allProjects.filter((row) => row && row.trashed_at);
-        state_trashError = '';
+      if (!response.ok) throw new Error(`任务读取失败（HTTP ${response.status}）`);
+      const data = await response.json().catch(() => null);
+      if (requestSeq !== lobbyLoadSeq) return;
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('任务读取失败：响应格式无效');
       }
-      platformProjects = mergePlatformProjects(platformRows, tasks);
+      const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+
+      const parsed = await readFormalProjectsResponse(projectsResponse);
+      if (requestSeq !== lobbyLoadSeq) return;
+      if (parsed.ok) {
+        let rows = parsed.rows;
+        // 先按初始响应算候选快照：只有“彻底不在 active + trashed 里”的本地记录
+        // 才需要再确认一次（首屏预取可能早于刚创建/恢复的项目）；仅在回收站里的
+        // 本地活动入口不需要确认，平台已经明确说它在回收站。
+        const initialTargets = localProjectReconcileTargets(projects, rows) || [];
+        const needsConfirm = initialTargets.some((target) => target.reason === 'missing');
+        let rowsForApply = null;
+        let confirmFailure = '';
+        if (needsConfirm) {
+          // 一次新的读取：防止拿陈旧的预取结果删掉刚创建/刚恢复的项目。
+          const confirmResponse = await readFormalProjects();
+          if (requestSeq !== lobbyLoadSeq) return;
+          const confirmParsed = await readFormalProjectsResponse(confirmResponse);
+          if (requestSeq !== lobbyLoadSeq) return;
+          if (confirmParsed.ok) rowsForApply = confirmParsed.rows;
+          else confirmFailure = confirmParsed.reason;
+        } else {
+          rowsForApply = rows;
+        }
+        if (confirmFailure) {
+          // 确认请求失败：不移除任何本地记录，也不拿初始列表覆盖已有平台数据。
+          platformProjects = mergePlatformProjects(platformProjectRows, tasks);
+          platformError = `平台项目读取失败：${confirmFailure}（确认）；已保留当前列表与本地项目入口`;
+        } else {
+          rows = rowsForApply;
+          platformProjectRows = rows.filter((row) => row && !row.trashed_at);
+          trashed = rows.filter((row) => row && Boolean(row.trashed_at));
+          platformProjects = mergePlatformProjects(platformProjectRows, tasks);
+          state_trashError = '';
+          const result = needsConfirm
+            ? reconcileLocalProjects(projects, rows, { activeId, candidates: initialTargets })
+            : reconcileLocalProjects(projects, rows, { activeId });
+          if (result.valid && result.changed) {
+            projects = result.projects;
+            const previousActiveId = activeId;
+            activeId = result.activeId;
+            persistProjects();
+            if (activeId !== previousActiveId) persistActive();
+          }
+          reconcileNotice = result.removed.length
+            ? `已移除 ${result.removed.length} 个平台上已不存在的项目入口`
+            : '';
+          platformError = '';
+        }
+      } else {
+        // 读取失败或响应畸形：本地记录全部保留，平台数据保持上一次明确成功的结果；
+        // 任务计数仍随本次 /tasks 更新（旧任务归堆入口因此也不会丢）。
+        platformProjects = mergePlatformProjects(platformProjectRows, tasks);
+        platformError = `平台项目读取失败：${parsed.reason}；已保留当前列表`;
+      }
       if (projects.length) return;
       // 归属的两种写法都要认：新任务带 `project_label`（平台单独给的一格），
       // 升级前的任务只有标题前缀「项目名 · 」。只认前缀的话，新派下来的活
@@ -498,11 +599,14 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [], initi
       recoverButton.textContent = `打开这个项目（已有 ${taskIds.length} 件事）`;
       recoverButton.hidden = false;
     } catch (error) {
+      if (requestSeq !== lobbyLoadSeq) return;
       // 保留现有平台项目与恢复入口，只把最新读取失败说清楚。
       platformError = `平台项目读取失败：${String((error && error.message) || error)}；已保留当前列表`;
     } finally {
-      projectDataLoaded = true;
-      render();
+      if (requestSeq === lobbyLoadSeq) {
+        projectDataLoaded = true;
+        render();
+      }
     }
   }
   void loadRecoverableProject();
@@ -1174,19 +1278,29 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [], initi
    *
    * id 由服务端随机生成 —— 界面不该决定 id，也不该拿名字当钥匙（同名项目可以有两个）。
    */
-  async function createPlatformProject(name, members = []) {
+  async function createPlatformProject(name, members = [], idempotencyKey = '') {
     const response = await formal('/api/formal/projects', {
       method: 'POST',
       cache: 'no-store',
-      headers: { 'Content-Type': 'application/json', 'X-Office-Formal': '1' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Office-Formal': '1',
+        ...(idempotencyKey ? { 'X-Office-Idempotency-Key': idempotencyKey } : {}),
+      },
       body: JSON.stringify({ name, members }),
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       const detail = data && data.error;
-      throw new Error(
+      const error = new Error(
         (detail && detail.message) || (typeof detail === 'string' ? detail : '') || `HTTP ${response.status}`,
       );
+      // A definitive HTTP answer lets the next attempt use a fresh idempotency
+      // key. A thrown network error has no status and keeps the key, so a retry
+      // after a lost response can still replay the project the server created.
+      error.status = response.status;
+      error.code = detail && detail.code ? detail.code : '';
+      throw error;
     }
     return data;
   }
@@ -1511,86 +1625,117 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [], initi
   }
 
   async function createProject() {
+    if (createBusy) return;
     const mode = pickedMode();
     const name = projectName.value.trim() || `新项目 ${String(sequence + 1).padStart(2, '0')}`;
-    // 对话框里的两处提示（脚注与按钮）：两条分支都要用，所以取在**函数开头**。
-    // 以前它只声明在转接分支里，平台分支引用它就是 ReferenceError —— 项目在
-    // 平台上建好了，界面却停在原地（2026-11-17 真机走查实测到的半截流程）。
     const hint = createDialog.querySelector('[data-create-hint]');
     const confirm = createDialog.querySelector('[data-confirm-create]');
-    // 转接项目先写进仓库再往下走：写不进去就当场说，别让"项目在仓库里"只是嘴上说说。
-    if (mode === 'relay') {
-      try {
-        await rememberRelayProject(name);
-      } catch (error) {
-        if (hint) hint.textContent = `没能把项目写进仓库：${error.message}；先修好再建。`;
-        if (confirm) confirm.disabled = false;
-        return;
-      }
-      if (confirm) confirm.disabled = false;
-    }
-    let platformId = '';
-    let platformGroup = '';
-    // 成员在对话框里勾的就是这个项目要用的执行窗口；先记下来：对话框一关，
-    // 那些勾选就没了，而它们正是要在这个新群里被开通的那几个。
     const selectedMembers = mode === 'relay'
       ? []
       : [...projectMembers.querySelectorAll('input:checked')].map(input => input.value);
-    if (projectSource.value === 'platform' && mode !== 'relay') {
-      // 现在没有云端：界面里的项目**就是**平台上那一个。所以建项目是真的建到平台上，
-      // id 由服务端随机生成（名字只是标签，重名不冲突、改名不动 id）。
-      // 建不到就当场说，不在本地造一个"看起来建好了"的假象。
-      try {
-        const created = await createPlatformProject(name, selectedMembers);
+    const idleLabel = confirm ? confirm.textContent : '';
+    createBusy = true;
+    createDialog.dataset.busy = '1';
+    if (confirm) { confirm.disabled = true; confirm.textContent = '创建中…'; }
+    if (hint) hint.textContent = '正在创建项目…';
+    let storedMembers = selectedMembers;
+    try {
+      // 转接项目先写进仓库再往下走：写不进去就当场说，别让"项目在仓库里"只是嘴上说说。
+      if (mode === 'relay') {
+        try {
+          if (!createKey) createKey = newCreateKey();
+          if (hint) hint.textContent = '正在把转接项目写进仓库…';
+          await rememberRelayProject(name);
+          createKey = '';
+        } catch (error) {
+          if (error && error.status) createKey = '';
+          if (hint) hint.textContent = `没能把项目写进仓库：${error.message}；先修好再建。`;
+          return;
+        }
+      }
+      let platformId = '';
+      let platformGroup = '';
+      if (projectSource.value === 'platform' && mode !== 'relay') {
+        // 现在没有云端：界面里的项目**就是**平台上那一个。所以建项目是真的建到平台上，
+        // id 由服务端随机生成（名字只是标签，重名不冲突、改名不动 id）。
+        // 建不到就当场说，不在本地造一个"看起来建好了"的假象。
+        if (hint) hint.textContent = '正在平台上创建项目和主群…';
+        let created;
+        try {
+          if (!createKey) createKey = newCreateKey();
+          created = await createPlatformProject(name, selectedMembers, createKey);
+        } catch (error) {
+          if (error && error.status) createKey = '';
+          if (hint) hint.textContent = `没能建到平台上：${error.message}`;
+          return;
+        }
         platformId = String(created.project_id || '');
         platformGroup = String(created.group_id || '');
-      } catch (error) {
-        if (hint) hint.textContent = `没能建到平台上：${error.message}`;
-        if (confirm) confirm.disabled = false;
-        return;
-      }
-      // 群有了，成员也得在这个群里**真的能干活**（worker 是按群起的）。
-      // 这一步失败不推翻项目 —— 项目确实建好了；但起不来的窗口要逐个说出来。
-      if (platformGroup && selectedMembers.length) {
-        if (confirm) confirm.disabled = true;
-        if (hint) hint.textContent = '正在为这个项目开通成员窗口…';
-        const failed = await provisionMembers(platformGroup, selectedMembers);
-        memberStartError = failed.length
-          ? `以下成员窗口没能在这个项目的群里起来：${failed.join('；')}。它们领不到本项目的活。`
+        // created.members is the platform's truth; failed_members never joined
+        // the group, so they must not be written into the local roster either.
+        const failedMemberIds = Array.isArray(created.failed_members)
+          ? created.failed_members.map(String)
+          : [];
+        const reportedMembers = Array.isArray(created.members)
+          ? created.members.map(String)
+          : selectedMembers;
+        storedMembers = reportedMembers.filter(id => !failedMemberIds.includes(id));
+        const rosterProblems = failedMemberIds.map(id => `${id}（没有加入项目群）`);
+        // 群有了，成员也得在这个群里**真的能干活**（worker 是按群起的）。
+        // 这一步失败不推翻项目 —— 项目确实建好了；但起不来的窗口要逐个说出来。
+        let workerProblems = [];
+        if (platformGroup && storedMembers.length) {
+          if (hint) hint.textContent = '正在为这个项目开通成员窗口…';
+          workerProblems = await provisionMembers(platformGroup, storedMembers);
+        }
+        const problems = [...rosterProblems, ...workerProblems];
+        memberStartError = problems.length
+          ? `以下成员窗口没能加入这个项目或启动 worker：${problems.join('；')}。它们暂时领不到本项目的活。`
           : '';
-        if (confirm) confirm.disabled = false;
         if (hint) hint.textContent = memberStartError
           ? '项目已创建，但部分成员没能开通（见大厅提示）。'
-          : '创建后将直接打开该项目的开工配置。';
+          : '项目已创建，正在进入开工配置…';
+      } else {
+        memberStartError = '';
+      }
+      sequence += 1;
+      const project = {
+        id: `project-${String(sequence).padStart(3, '0')}`,
+        index: String(sequence).padStart(2, '0'),
+        name,
+        createdAt: nowTime(),
+        phase: 'phone',
+        source: projectSource.value,
+        // 平台上的那两个 id：改名、移除、找回都按 id 走，不按名字。
+        ...(platformId ? { platformProjectId: platformId, platformGroupId: platformGroup } : {}),
+        // 走哪条路由这个字段决定（见 syncMode）：'dispatch' 是老路，'relay' 是转接。
+        mode,
+        members: storedMembers,
+      };
+      projects.push(project);
+      activeId = project.id;
+      persistProjects();
+      persistActive();
+      createKey = '';
+      createDialog.close();
+      render();
+      // `openAfterCreate` tells the host to jump straight into the opening
+      // wizard; the lobby no longer round-trips through the project phone.
+      // 转接项目没有"开工配置"这一步，所以不带这个标记。
+      onOpenProject(clone(project), { openAfterCreate: mode !== 'relay' });
+    } finally {
+      createBusy = false;
+      delete createDialog.dataset.busy;
+      if (confirm) {
+        confirm.disabled = false;
+        confirm.textContent = idleLabel || (mode === 'relay' ? '创建并进入转接视图' : '创建并进入开工配置');
       }
     }
-    sequence += 1;
-    const project = {
-      id: `project-${String(sequence).padStart(3, '0')}`,
-      index: String(sequence).padStart(2, '0'),
-      name,
-      createdAt: nowTime(),
-      phase: 'phone',
-      source: projectSource.value,
-      // 平台上的那两个 id：改名、移除、找回都按 id 走，不按名字。
-      ...(platformId ? { platformProjectId: platformId, platformGroupId: platformGroup } : {}),
-      // 走哪条路由这个字段决定（见 syncMode）：'dispatch' 是老路，'relay' 是转接。
-      mode,
-      members: selectedMembers,
-    };
-    projects.push(project);
-    activeId = project.id;
-    persistProjects();
-    persistActive();
-    createDialog.close();
-    render();
-    // `openAfterCreate` tells the host to jump straight into the opening
-    // wizard; the lobby no longer round-trips through the project phone.
-    // 转接项目没有"开工配置"这一步，所以不带这个标记。
-    onOpenProject(clone(project), { openAfterCreate: mode !== 'relay' });
   }
 
   root.querySelector('[data-new-project]').addEventListener('click', () => {
+    if (createBusy) return;
+    createKey = '';
     createDialog.showModal();
     syncMode();
     projectName.focus();
@@ -1598,9 +1743,9 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [], initi
   for (const radio of createDialog.querySelectorAll('input[name="project-mode"]')) {
     radio.addEventListener('change', syncMode);
   }
-  createDialog.querySelector('[data-close-create]').addEventListener('click', () => createDialog.close());
+  createDialog.querySelector('[data-close-create]').addEventListener('click', () => { if (!createBusy) createDialog.close(); });
   createDialog.querySelector('[data-confirm-create]').addEventListener('click', () => void createProject());
-  createDialog.addEventListener('cancel', event => { event.preventDefault(); createDialog.close(); });
+  createDialog.addEventListener('cancel', event => { event.preventDefault(); if (!createBusy) createDialog.close(); });
 
   recoverButton.addEventListener('click', () => {
     if (!recoverable || projects.length) return;
@@ -1655,7 +1800,9 @@ export function mountProjectWorkspace({ root, onOpenProject, members = [], initi
         loadRecoverableProject(),
         loadFormalStatus(),
         loadRepoRelayProject(),
-        loadTools({ probe: true }),
+        // 刷新不是探测：这里只读安装清单 / 本地缓存，`--version` 子进程必须由
+        // 人点「探测这台机器」才启动（见 loadTools 上方的说明）。
+        loadTools(),
       ]);
       render();
     },

@@ -17,11 +17,13 @@ import {execFile, spawn} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {promisify} from 'node:util';
+import {createKeyedLock, probeFoundNothing} from './provision-lock.mjs';
 
 const execFileAsync = promisify(execFile);
 
 const WINDOW_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const GROUP_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const PROBE_FAILED = '无法确认管理员 worker 是否在运行（进程探测失败），未启动新 worker；请稍后重试';
 
 export function createAdminWorkerProvisioner({
   repoRoot,
@@ -29,6 +31,7 @@ export function createAdminWorkerProvisioner({
   dataDir,
   upstream,
   reviewRounds = 2,
+  _deps = {},
 }) {
   const root = path.resolve(repoRoot);
   const pythonExe = python || path.join(root, '.venv', 'Scripts', 'python.exe');
@@ -53,7 +56,7 @@ export function createAdminWorkerProvisioner({
     try {
       ({stdout} = await execFileAsync(
         pythonExe,
-        ['-m', 'app.auth', 'issue', '--type', 'harness', '--id', harnessId, '--label', '办公室管理员'],
+        ['-m', 'app.auth', 'issue', '--type', 'harness', '--id', harnessId, '--label', '办公室管理员', '--rotate'],
         {cwd: path.join(root, 'backend'), timeout: 60000, windowsHide: true},
       ));
     } catch (error) {
@@ -77,6 +80,7 @@ export function createAdminWorkerProvisioner({
 
   /** 这个管理员 worker 现在是不是在为**这个群**跑着？（精确匹配 id 与群） */
   async function runningFor(harnessId, group) {
+    if (_deps.runningFor) return Boolean(await _deps.runningFor(harnessId, group));
     const escape = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const harnessFlag = new RegExp(
       `--admin-harness-id(?:\\s+|=)"?${escape(harnessId)}"?(?=\\s|$)`,
@@ -91,8 +95,9 @@ export function createAdminWorkerProvisioner({
           {timeout: 5000},
         );
         return String(stdout).split('\n').some(matches);
-      } catch {
-        return false;
+      } catch (error) {
+        if (probeFoundNothing(error)) return false;
+        throw new Error(PROBE_FAILED);
       }
     }
     const script =
@@ -107,12 +112,13 @@ export function createAdminWorkerProvisioner({
       );
       return String(stdout).split(/\r?\n/).some(matches);
     } catch {
-      return false;
+      throw new Error(PROBE_FAILED);
     }
   }
 
   /** 它锚定过一次没有（状态文件里的 initialized）。 */
   function anchored(harnessId, group) {
+    if (_deps.anchored) return Boolean(_deps.anchored(harnessId, group));
     try {
       const text = fs.readFileSync(stateFileFor(harnessId, group), 'utf8');
       const state = JSON.parse(text);
@@ -123,6 +129,7 @@ export function createAdminWorkerProvisioner({
   }
 
   function spawnAdminWorker(harnessId, group) {
+    if (_deps.spawnAdminWorker) return _deps.spawnAdminWorker(harnessId, group);
     const args = [
       '-m',
       'app.admin.worker',
@@ -150,7 +157,70 @@ export function createAdminWorkerProvisioner({
     return child.pid;
   }
 
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const sleep = _deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const waitAttempts = Number.isInteger(_deps.waitAttempts) ? _deps.waitAttempts : 40;
+  const waitMs = Number.isFinite(_deps.waitMs) ? _deps.waitMs : 500;
+  const withKeyLock = createKeyedLock();
+
+  async function ensureLocked(id, wanted) {
+    let running;
+    try {
+      running = await runningFor(id, wanted);
+    } catch (error) {
+      return {
+        ready: false,
+        started: false,
+        reason: String(error?.message || error) || PROBE_FAILED,
+      };
+    }
+    if (running && anchored(id, wanted)) {
+      return {ready: true, started: false, reason: '这个管理员已经在这个群里就位'};
+    }
+    const notes = [];
+    let started = false;
+    let pid = null;
+    if (!running) {
+      try {
+        if (!readKey(id)) {
+          await issueCredential(id);
+          notes.push('已签发平台凭据');
+        }
+        pid = spawnAdminWorker(id, wanted);
+        started = true;
+      } catch (error) {
+        return {
+          ready: false,
+          started: false,
+          reason: `${notes.join('；')}${notes.length ? '；' : ''}${error.message}`,
+        };
+      }
+      notes.push(`已启动管理员 worker（pid ${pid}）`);
+    } else {
+      // A live process that has not anchored yet is still the one worker for
+      // this group. Spawning another to "make it faster" gives two workers the
+      // same queue; wait and report instead of guessing.
+      notes.push('管理员 worker 已在运行但尚未锚定；等待它就位，不再启动第二个');
+    }
+    for (let attempt = 0; attempt <= waitAttempts; attempt += 1) {
+      if (anchored(id, wanted)) {
+        return {
+          ready: true,
+          started,
+          ...(pid ? {pid} : {}),
+          reason: started ? notes.join('；') : '管理员 worker 已在运行并完成锚定',
+        };
+      }
+      if (attempt < waitAttempts) await sleep(waitMs);
+    }
+    return {
+      ready: false,
+      started,
+      ...(pid ? {pid} : {}),
+      reason:
+        `${notes.join('；')}；` +
+        (started ? '但它 20 秒内没有就位，目标先不交出去' : '它仍在运行但未完成锚定，目标先不交出去'),
+    };
+  }
 
   return {
     /**
@@ -164,35 +234,9 @@ export function createAdminWorkerProvisioner({
       const wanted = String(group || '').trim();
       if (!WINDOW_ID.test(id)) return {ready: false, started: false, reason: '管理员窗口 id 不合法'};
       if (!GROUP_ID.test(wanted)) return {ready: false, started: false, reason: '群 id 不合法'};
-
-      if ((await runningFor(id, wanted)) && anchored(id, wanted)) {
-        return {ready: true, started: false, reason: '这个管理员已经在这个群里就位'};
-      }
-      const notes = [];
-      if (!readKey(id)) {
-        await issueCredential(id);
-        notes.push('已签发平台凭据');
-      }
-      let pid;
-      try {
-        pid = spawnAdminWorker(id, wanted);
-      } catch (error) {
-        return {ready: false, started: false, reason: `${notes.join('；')}；${error.message}`};
-      }
-      notes.push(`已启动管理员 worker（pid ${pid}）`);
-      // 等它锚定过一次：锚定之前落下来的目标会被当成历史目标跳过。
-      for (let attempt = 0; attempt < 40; attempt += 1) {
-        await sleep(500);
-        if (anchored(id, wanted)) {
-          return {ready: true, started: true, pid, reason: notes.join('；')};
-        }
-      }
-      return {
-        ready: false,
-        started: true,
-        pid,
-        reason: `${notes.join('；')}；但它 20 秒内没有就位，目标先不交出去`,
-      };
+      // One critical section per (harness, group): a concurrent ensure for the
+      // same pair waits, then observes the worker the first call started.
+      return withKeyLock(`${id}@${wanted}`, () => ensureLocked(id, wanted));
     },
   };
 }

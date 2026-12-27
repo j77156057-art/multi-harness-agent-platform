@@ -102,8 +102,20 @@ class TokenService:
     def __init__(self, database: Database) -> None:
         self.database = database
 
-    def issue(self, *, subject_type: str, subject_id: str, label: str = "") -> str:
-        """Create a token and return its plaintext once."""
+    def issue(
+        self,
+        *,
+        subject_type: str,
+        subject_id: str,
+        label: str = "",
+        rotate: bool = False,
+    ) -> str:
+        """Create a token and return its plaintext once.
+
+        ``rotate=True`` revokes every active token for the same subject in the
+        same transaction before inserting the new one. Without it, issuing is
+        additive (the existing multi-token behaviour).
+        """
         if subject_type not in SUBJECT_TYPES:
             raise AuthTokenError(f"unknown subject type {subject_type!r}; use {SUBJECT_TYPES}")
         subject_id = subject_id.strip()
@@ -114,12 +126,19 @@ class TokenService:
                 f"harness {subject_id!r} is not in the registry; register it before issuing a token"
             )
         raw = TOKEN_PREFIX + secrets.token_hex(32)
+        now = _now()
         with self.database.transaction() as conn:
+            if rotate:
+                conn.execute(
+                    "UPDATE auth_tokens SET revoked_at = ?, revoked_reason = ?"
+                    " WHERE subject_type = ? AND subject_id = ? AND revoked_at IS NULL",
+                    (now, "rotated", subject_type, subject_id),
+                )
             conn.execute(
                 "INSERT INTO auth_tokens(token_hash, subject_type, subject_id, label,"
                 " created_at, revoked_at, revoked_reason)"
                 " VALUES (?, ?, ?, ?, ?, NULL, NULL)",
-                (hash_token(raw), subject_type, subject_id, label, _now()),
+                (hash_token(raw), subject_type, subject_id, label, now),
             )
         return raw
 

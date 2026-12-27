@@ -13,6 +13,7 @@ conditions live in database columns, and the only sweeper-owned state is the
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 
@@ -22,6 +23,7 @@ from app.scheduler.archive_gc import sweep_archive_gc
 from app.scheduler.archive_prune import sweep_archive_prune
 from app.scheduler.report import SweepReport
 from app.scheduler.sweeps import (
+    SWEEP_MONOTONIC_NOW,
     sweep_aging,
     sweep_attempt_reconcile,
     sweep_blocked_sla,
@@ -111,16 +113,21 @@ def run_all_sweeps(
     """
     moment = now or datetime.now(UTC)
     reports: list[SweepReport] = []
-    for name, sweep in SWEEPS:
-        try:
-            reports.append(sweep(database, moment, repo))
-        except Exception as exc:  # noqa: BLE001 - one sweep must not kill the rest
-            # 少跑一个 sweep 只是少做一件事；进程死了，下一件也没人做了。
-            reports.append(
-                SweepReport(
-                    name,
-                    0,
-                    {"error": f"{type(exc).__name__}: {exc}"},
+    clock_token = SWEEP_MONOTONIC_NOW.set(time.monotonic()) if now is None else None
+    try:
+        for name, sweep in SWEEPS:
+            try:
+                reports.append(sweep(database, moment, repo))
+            except Exception as exc:  # noqa: BLE001 - one sweep must not kill the rest
+                # 少跑一个 sweep 只是少做一件事；进程死了，下一件也没人做了。
+                reports.append(
+                    SweepReport(
+                        name,
+                        0,
+                        {"error": f"{type(exc).__name__}: {exc}"},
+                    )
                 )
-            )
+    finally:
+        if clock_token is not None:
+            SWEEP_MONOTONIC_NOW.reset(clock_token)
     return reports

@@ -32,6 +32,11 @@ def main(argv: list[str] | None = None) -> int:
     issue.add_argument("--type", required=True, choices=["harness", "human"])
     issue.add_argument("--id", required=True, dest="subject_id")
     issue.add_argument("--label", default="")
+    issue.add_argument(
+        "--rotate",
+        action="store_true",
+        help="revoke this subject's existing active tokens first (old key files stop working)",
+    )
 
     revoke = commands.add_parser(
         "revoke", help="revoke a token by its plaintext or by the fingerprint `list` prints"
@@ -58,7 +63,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "issue":
         try:
             raw = service.issue(
-                subject_type=args.type, subject_id=args.subject_id, label=args.label
+                subject_type=args.type,
+                subject_id=args.subject_id,
+                label=args.label,
+                rotate=args.rotate,
             )
         except UnknownHarness as exc:
             _emit({"refused": str(exc)})
@@ -73,6 +81,7 @@ def main(argv: list[str] | None = None) -> int:
                     "subject_id": args.subject_id,
                     "label": args.label,
                     "token": raw,
+                    "rotated_previous": bool(args.rotate),
                     "note": "shown once; only its hash is stored",
                     "enforcement": settings.auth_mode,
                 }

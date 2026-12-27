@@ -21,9 +21,10 @@ the CLI; only the model behind it is shared.
 
 from __future__ import annotations
 
+import copy
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -61,6 +62,12 @@ from app.pool.translate import (
     text_to_responses_stream,
 )
 from app.usage.cli_reported import read_reported_records
+
+# Parsed usage snapshots keyed by the ledgers' (path, mtime_ns, size). Polling
+# the observatory used to re-read and re-parse the whole usage log twice per
+# request even when nothing had changed; unchanged ledgers now hit this cache.
+_USAGE_CACHE: dict[str, tuple[tuple[object, ...], dict[str, Any]]] = {}
+_USAGE_CACHE_LIMIT = 16
 
 #: How long a discovered upstream list / model list is reused.
 DISCOVERY_TTL_SECONDS = 30.0
@@ -1147,7 +1154,41 @@ class PoolService:
             return {}
         return cached_minimax_quota()
 
+    def _usage_signature(self) -> tuple[object, ...]:
+        if self.usage_path is None:
+            return ()
+        entries: list[object] = []
+        for path in (
+            self.usage_path,
+            self.usage_path.parent / "usage-corrections.jsonl",
+            self.usage_path.parent / "usage-reported.jsonl",
+        ):
+            try:
+                stat = path.stat()
+                entries.append((str(path), stat.st_mtime_ns, stat.st_size))
+            except OSError:
+                entries.append((str(path), None, None))
+        return tuple(entries)
+
+    def _cached_usage(self, key: str, compute: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        signature = self._usage_signature()
+        cache_key = f"{key}:{self.usage_path}"
+        entry = _USAGE_CACHE.get(cache_key)
+        if entry is not None and entry[0] == signature:
+            return copy.deepcopy(entry[1])
+        value = compute()
+        if len(_USAGE_CACHE) >= _USAGE_CACHE_LIMIT and cache_key not in _USAGE_CACHE:
+            _USAGE_CACHE.pop(next(iter(_USAGE_CACHE)))
+        _USAGE_CACHE[cache_key] = (signature, copy.deepcopy(value))
+        return value
+
     def usage_timeline(self, *, hours: int = 24) -> dict[str, Any]:
+        hours = max(1, min(int(hours), 24 * 14))
+        return self._cached_usage(
+            f"timeline:{hours}", lambda: self._usage_timeline_compute(hours=hours)
+        )
+
+    def _usage_timeline_compute(self, *, hours: int = 24) -> dict[str, Any]:
         """The quota spend over time, hour by hour.
 
         A total is not enough to answer "已用额度": the human needs to see
@@ -1311,6 +1352,9 @@ class PoolService:
         return found
 
     def usage_summary(self) -> dict[str, Any]:
+        return self._cached_usage("summary", self._usage_summary_compute)
+
+    def _usage_summary_compute(self) -> dict[str, Any]:
         """Whose quota was spent, and by whom.
 
         Two views, because both questions matter: *which quota* was spent (the

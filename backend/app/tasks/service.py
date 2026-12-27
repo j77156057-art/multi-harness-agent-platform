@@ -40,6 +40,7 @@ from app.events.store import EventRecord, EventStore
 from app.git.diff import PATCH_LIMIT_BYTES, compute_task_diff
 from app.git.repo import CanonicalRepo
 from app.git.worktree import WorktreeManager
+from app.group_roster import harness_allowed_in_group
 from app.lease.service import iso, parse_iso, release_lease
 from app.plan.validator import PlanError, PlanSpec, PlanValidator, TaskSpec
 from app.review_kinds import with_finding_kinds
@@ -394,7 +395,13 @@ class SchedulerService:
     def add_group_member(
         self, *, group_id: str, harness_id: str, role: str = "member", added_by: str | None = None
     ) -> dict[str, object]:
-        """把一个窗口记成这个群的成员（幂等）。空项目也能有成员，换浏览器不丢。"""
+        """把一个窗口记成这个群的成员（幂等）。空项目也能有成员，换浏览器不丢。
+
+        有成员表的群会把它当作准入名册：新领活、评审 claim/submit 与 owner 心跳/
+        提交都要求窗口在册（管理员窗口和人类评审豁免）。空名册的老项目不限制。
+        ``role`` 目前只是名册标签；管理员权力仍由 AP_ADMIN_SUBJECTS + token 策略决定。
+        移出成员阻止其下一次受保护动作，但不会杀掉已起的 worker —— 仍需停 worker。
+        """
         harness = str(harness_id or "").strip()
         if not harness or len(harness) > 120:
             raise InvalidInput("harness_id must be a non-empty id (<= 120 chars)")
@@ -564,24 +571,25 @@ class SchedulerService:
         decided_by_id: str,
         reason: str,
         now: str,
+        check_ids: bool = False,
     ) -> None:
-        """只在 pending 内修订；原值与最终值同事务留档。"""
-        changes = revisions or {}
-        final = {
-            field: str(changes[field] if field in changes else row[field]).strip()
-            for field in ("project_id", "project_name", "group_id", "group_name")
-        }
-        if any(not value or len(value) > 120 for value in final.values()):
-            raise InvalidInput("project and group ids/names must be 1..120 characters")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", final["project_id"]):
-            raise InvalidInput("invalid project id")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", final["group_id"]):
-            raise InvalidInput("invalid group id")
-        changed = any(final[field] != str(row[field]) for field in final)
+        """只在 pending 内修订；原值与最终值同事务留档。
+
+        ``check_ids`` 只由批准路径打开：写入任何修订/项目/群之前，先用最终
+        project_id/group_id 对照既有资源与其他 pending 申请查重；冲突时抛
+        Conflict（409），整个事务回滚，申请保持 pending 且不写修订行。拒绝
+        不创建资源，仍保持原有行为不做 ID 查重。
+        """
+        final, changed = self._validated_request_revision(row, revisions=revisions, reason=reason)
+        if check_ids:
+            self._assert_project_creation_ids_available(
+                conn,
+                request_id=str(row["request_id"]),
+                project_id=final["project_id"],
+                group_id=final["group_id"],
+            )
         if not changed:
             return
-        if not reason.strip():
-            raise InvalidInput("a revision reason is required")
         conn.execute(
             "INSERT INTO project_creation_request_revisions("
             "revision_id, request_id, original_project_id, original_project_name,"
@@ -617,6 +625,62 @@ class SchedulerService:
             ),
         )
 
+    def _validated_request_revision(
+        self,
+        row: sqlite3.Row | dict[str, object],
+        *,
+        revisions: dict[str, str] | None,
+        reason: str,
+    ) -> tuple[dict[str, str], bool]:
+        """校验修订输入并给出最终字段；不写库，批准与拒绝共用同一套规则。"""
+        changes = revisions or {}
+        final = {
+            field: str(changes[field] if field in changes else row[field]).strip()
+            for field in ("project_id", "project_name", "group_id", "group_name")
+        }
+        if any(not value or len(value) > 120 for value in final.values()):
+            raise InvalidInput("project and group ids/names must be 1..120 characters")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", final["project_id"]):
+            raise InvalidInput("invalid project id")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", final["group_id"]):
+            raise InvalidInput("invalid group id")
+        changed = any(final[field] != str(row[field]) for field in final)
+        if changed and not reason.strip():
+            raise InvalidInput("a revision reason is required")
+        return final, changed
+
+    @staticmethod
+    def _assert_project_creation_ids_available(
+        conn: sqlite3.Connection,
+        *,
+        request_id: str,
+        project_id: str,
+        group_id: str,
+    ) -> None:
+        """批准前核对最终 ID：不得撞既有项目/群或另一条 pending 申请。
+
+        错误码稳定区分 project/group，消息说明撞的是哪个 ID 以及是已存在还是
+        被另一条待审批申请占用。查询排除本申请，避免把自身当成冲突。
+        """
+        if conn.execute("SELECT 1 FROM projects WHERE project_id = ?", (project_id,)).fetchone():
+            raise Conflict(f"project {project_id} already exists", code="project.id_conflict")
+        if conn.execute("SELECT 1 FROM groups WHERE group_id = ?", (group_id,)).fetchone():
+            raise Conflict(f"group {group_id} already exists", code="group.id_conflict")
+        for kind, candidate in (("project", project_id), ("group", group_id)):
+            pending = conn.execute(
+                "SELECT request_id FROM project_creation_requests"
+                " WHERE status = 'pending' AND request_id <> ?"
+                " AND (project_id = ? OR group_id = ?)"
+                " ORDER BY created_at, request_id LIMIT 1",
+                (request_id, candidate, candidate),
+            ).fetchone()
+            if pending is not None:
+                raise Conflict(
+                    f"{kind} {candidate} is already claimed by pending project creation"
+                    f" request {pending['request_id']}",
+                    code=f"{kind}.id_conflict",
+                )
+
     def approve_project_creation(
         self,
         *,
@@ -644,23 +708,38 @@ class SchedulerService:
                 decided_by_id=decided_by_id,
                 reason=reason,
                 now=now,
+                check_ids=True,
             )
             row = conn.execute(
                 "SELECT * FROM project_creation_requests WHERE request_id = ?", (request_id,)
             ).fetchone()
-            self._insert_project(
-                conn,
-                project_id=str(row["project_id"]),
-                name=str(row["project_name"]),
-                now=now,
-            )
-            self._insert_group(
-                conn,
-                group_id=str(row["group_id"]),
-                project_id=str(row["project_id"]),
-                name=str(row["group_name"]),
-                now=now,
-            )
+            project_id = str(row["project_id"])
+            group_id = str(row["group_id"])
+            try:
+                self._insert_project(
+                    conn,
+                    project_id=project_id,
+                    name=str(row["project_name"]),
+                    now=now,
+                )
+            except sqlite3.IntegrityError as exc:
+                # 前置查重与 BEGIN IMMEDIATE 已覆盖正常路径；若唯一/外键约束仍在
+                # INSERT 触发，映射为 ID 冲突 409，事务由上下文整体回滚。
+                raise Conflict(
+                    f"project {project_id} already exists", code="project.id_conflict"
+                ) from exc
+            try:
+                self._insert_group(
+                    conn,
+                    group_id=group_id,
+                    project_id=project_id,
+                    name=str(row["group_name"]),
+                    now=now,
+                )
+            except sqlite3.IntegrityError as exc:
+                raise Conflict(
+                    f"group {group_id} already exists", code="group.id_conflict"
+                ) from exc
             conn.execute(
                 "UPDATE project_creation_requests SET status = 'approved',"
                 " decided_by_type = ?, decided_by_id = ?, decided_at = ?, decision_reason = ?"
@@ -1862,11 +1941,22 @@ class SchedulerService:
         for 20 minutes by default. Claiming twice for the same reviewer returns
         the existing lease instead of minting a second one, so a retried claim
         cannot leave two reviewers believing they own the same review.
+
+        Only the task's current attempt is reviewable: a superseded attempt may
+        still exist with its receipt, but approving it would strand the task in
+        ``approved`` while the merge gate insists on the current attempt.
         """
         with self.database.transaction() as conn:
             task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             if task is None:
                 raise NotFound(f"unknown task: {task_id}")
+            current_attempt = str(task["current_attempt_id"] or "")
+            if current_attempt != attempt_id:
+                raise Conflict(
+                    f"attempt {attempt_id} is not the current attempt for {task_id}"
+                    f" (current: {current_attempt or 'none'})",
+                    code="review.attempt_not_current",
+                )
             status = TaskStatus(str(task["status"]))
             if status is not TaskStatus.AWAITING_REVIEW:
                 raise Conflict(
@@ -1886,6 +1976,15 @@ class SchedulerService:
                 raise Conflict(
                     "a reviewer must not review its own attempt",
                     code="review.self_review_forbidden",
+                )
+            if reviewer_kind == "harness" and not harness_allowed_in_group(
+                conn,
+                group_id=str(task["group_id"]),
+                harness_id=reviewer_harness_id,
+            ):
+                raise Conflict(
+                    f"reviewer {reviewer_harness_id} is not a member of this group",
+                    code="review.not_in_group",
                 )
             relation = self._assert_review_policy(
                 conn,
@@ -2023,6 +2122,10 @@ class SchedulerService:
         unleased. R10 §21's flow is claim-then-submit, so the unleased path is
         an MVP simplification rather than the intended one.
 
+        A retry of an already-completed review with the same payload returns the
+        recorded result instead of tripping the state gate; a different payload
+        under the same review tuple is ``review.idempotency_conflict``.
+
         The full Merge Gate cross-assertions live in ``app.merge.gate``; this
         method records the verdict and applies its two R10 §10 edges.
         """
@@ -2056,11 +2159,87 @@ class SchedulerService:
             task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             if task is None:
                 raise NotFound(f"unknown task: {task_id}")
+            # A retry of an already-completed review returns the original outcome
+            # without touching task state. The task may since have moved on (approved,
+            # sent back, even reworked), so this runs before the status / current-attempt
+            # gates. A different payload under the same review tuple is a conflict.
+            existing = conn.execute(
+                "SELECT * FROM reviews WHERE task_id = ? AND attempt_id = ?"
+                " AND reviewer_harness_id = ? AND review_revision = ?",
+                (task_id, attempt_id, reviewer_harness_id, review_revision),
+            ).fetchone()
+            if existing is not None and str(existing["status"]) == "completed":
+                stored_id = str(existing["review_id"])
+                stored_verdict = str(existing["verdict"])
+                same_request = (
+                    (review_id is None or str(review_id) == stored_id)
+                    and stored_verdict == verdict
+                    and str(existing["reviewed_commit"]) == reviewed_commit
+                    and existing["findings_json"] == _findings_json(findings)
+                )
+                if not same_request:
+                    raise Conflict(
+                        "this review is already completed with a different request;"
+                        " retry the original request or inspect the recorded review",
+                        code="review.idempotency_conflict",
+                    )
+                exhausted = False
+                if stored_verdict == "request_changes":
+                    for row in conn.execute(
+                        "SELECT payload_json FROM task_events WHERE aggregate_type = 'task'"
+                        " AND aggregate_id = ? AND event_name = ?",
+                        (task_id, EventKind.REVIEW_ROUND_EXHAUSTED.value),
+                    ):
+                        try:
+                            payload = json.loads(str(row["payload_json"]))
+                        except (TypeError, ValueError):
+                            continue
+                        if str(payload.get("review_id") or "") == stored_id:
+                            exhausted = True
+                            break
+                return {
+                    "review_id": stored_id,
+                    "task_id": task_id,
+                    "verdict": stored_verdict,
+                    "event": (
+                        EventKind.APPROVE.value
+                        if stored_verdict == "approve"
+                        else EventKind.REQUEST_CHANGES.value
+                    ),
+                    "seq": existing["completed_seq"],
+                    "replayed": True,
+                    "review_rounds_exhausted": exhausted,
+                    "next": (
+                        TaskStatus.ESCALATED.value
+                        if exhausted
+                        else (
+                            TaskStatus.APPROVED.value
+                            if stored_verdict == "approve"
+                            else TaskStatus.CHANGES_REQUESTED.value
+                        )
+                    ),
+                }
+            current_attempt = str(task["current_attempt_id"] or "")
+            if current_attempt != attempt_id:
+                raise Conflict(
+                    f"attempt {attempt_id} is not the current attempt for {task_id}"
+                    f" (current: {current_attempt or 'none'})",
+                    code="review.attempt_not_current",
+                )
             status = TaskStatus(str(task["status"]))
             if status is not TaskStatus.AWAITING_REVIEW:
                 raise Conflict(
                     f"{task_id} is {status.value}; review needs awaiting_review",
                     code="review.requires_verify_receipt",
+                )
+            if reviewer_kind == "harness" and not harness_allowed_in_group(
+                conn,
+                group_id=str(task["group_id"]),
+                harness_id=reviewer_harness_id,
+            ):
+                raise Conflict(
+                    f"reviewer {reviewer_harness_id} is not a member of this group",
+                    code="review.not_in_group",
                 )
             if verdict == "approve":
                 self._assert_review_contract(conn, task=task, findings=findings)
@@ -2111,25 +2290,6 @@ class SchedulerService:
             # unique key (task, attempt, reviewer, revision) cannot tell a
             # claimed row awaiting its verdict from a finished review, so a
             # second insert would look like a duplicate revision.
-            existing = conn.execute(
-                "SELECT * FROM reviews WHERE task_id = ? AND attempt_id = ?"
-                " AND reviewer_harness_id = ? AND review_revision = ?",
-                (task_id, attempt_id, reviewer_harness_id, review_revision),
-            ).fetchone()
-            if existing is not None and str(existing["status"]) == "completed":
-                return {
-                    "review_id": str(existing["review_id"]),
-                    "task_id": task_id,
-                    "verdict": str(existing["verdict"]),
-                    "event": (
-                        EventKind.APPROVE.value
-                        if str(existing["verdict"]) == "approve"
-                        else EventKind.REQUEST_CHANGES.value
-                    ),
-                    "seq": existing["completed_seq"],
-                    "replayed": True,
-                }
-
             if existing is not None:
                 review_id = str(existing["review_id"])
                 conn.execute(

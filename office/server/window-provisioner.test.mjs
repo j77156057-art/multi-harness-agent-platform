@@ -93,4 +93,74 @@ const TOKEN = 'apt_' + 'a'.repeat(64);
   assert.equal(workers.length, 0);
 }
 
+// 3) 同一个 (窗口, 群) 的并发 provision 只起一个 worker；探测失败不会当空列表。
+{
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'window-provisioner-race-'));
+  const dataDir = path.join(root, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(path.join(dataDir, 'codex.key'), TOKEN);
+  const workers = [];
+  let spawns = 0;
+  const provisioner = createWindowProvisioner({
+    repoRoot: root,
+    python: process.execPath,
+    dataDir,
+    canonicalRepo: path.join(root, 'canonical.git'),
+    worktreeRoot: path.join(root, 'wt'),
+    group: 'G-race',
+    upstream: 'http://127.0.0.1:8848',
+    tokenFile: TOKEN,
+    _deps: {
+      probeWorkers: async () => {
+        // Widen the race window: without a per-key lock both calls see [].
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return workers.map((item) => ({ ...item }));
+      },
+      spawnWorker: (harnessId, group) => {
+        spawns += 1;
+        const pid = 8000 + spawns;
+        workers.push({ pid, group });
+        return pid;
+      },
+      kill: () => {},
+    },
+  });
+  const results = await Promise.all([
+    provisioner.provision('codex', { group: 'G-race' }),
+    provisioner.provision('codex', { group: 'G-race' }),
+  ]);
+  assert.equal(spawns, 1, 'concurrent provision for one (window, group) starts one worker');
+  assert.equal(results.filter((item) => item.started).length, 1);
+  assert.equal(results.filter((item) => item.started === false).length, 1);
+}
+
+{
+  let spawns = 0;
+  const provisioner = createWindowProvisioner({
+    repoRoot: fs.mkdtempSync(path.join(os.tmpdir(), 'window-provisioner-probe-')),
+    python: process.execPath,
+    dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'window-provisioner-probe-data-')),
+    canonicalRepo: 'unused',
+    worktreeRoot: 'unused',
+    group: 'G-probe',
+    upstream: 'http://127.0.0.1:8848',
+    tokenFile: TOKEN,
+    _deps: {
+      probeWorkers: async () => {
+        throw new Error('process table unreadable');
+      },
+      spawnWorker: () => {
+        spawns += 1;
+        return 8100;
+      },
+      kill: () => {},
+    },
+  });
+  await assert.rejects(
+    () => provisioner.provision('codex', { group: 'G-probe' }),
+    (error) => error.status === 503 && /探测失败/.test(error.message),
+  );
+  assert.equal(spawns, 0, 'a failed probe must not spawn a second worker on a guess');
+}
+
 console.log('window-provisioner: ok');

@@ -21,9 +21,11 @@ import json
 import os
 import platform
 import subprocess
+import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
@@ -32,6 +34,7 @@ from app.config import settings
 from app.db.connection import Database
 from app.events.store import EventStore
 from app.git.repo import CanonicalRepo, run_git
+from app.lease.service import BOOT_ID
 from app.spec import EventKind, TaskStatus
 from app.verify.overlay import Overlay, OverlayError, OverlayManager
 from app.verify.profile import VerifyPolicy, VerifyProfile
@@ -190,6 +193,7 @@ class VerifyWorker:
         )
         self.runner: CommandRunner = runner or default_runner
         self.store = EventStore(database)
+        self.worker_label = f"verify-worker-{os.getpid()}"
 
     # ------------------------------------------------------------------ run
 
@@ -223,8 +227,12 @@ class VerifyWorker:
                 return self._replay(conn, existing)
         self._open_job(job)
 
-        outcome = self._execute(job)
-        return outcome
+        # The job carries its own lease and a heartbeat while the (possibly long)
+        # baseline/head commands run. The sweeper must use that lease, not the
+        # age of the task's last event, or a legitimate >30-minute verify is
+        # requeued and run a second time alongside the first.
+        with self._heartbeat(job):
+            return self._execute(job)
 
     def _execute(self, job: _Job) -> VerifyOutcome:
         baseline_exit: int | None = None
@@ -299,22 +307,65 @@ class VerifyWorker:
     # ------------------------------------------------------------- internals
 
     def _open_job(self, job: _Job) -> None:
+        lease_until = (
+            datetime.now(UTC) + timedelta(seconds=settings.verify_lease_seconds)
+        ).isoformat()
         with self.database.transaction() as conn:
             conn.execute(
                 'INSERT INTO verify_jobs(job_id, task_id, attempt_id, "commit", base_commit,'
-                " status, queue_reason, fencing_epoch, verify_profile, created_seq)"
-                " VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)",
+                " lease_until, worker_id, pid, boot_id, status, queue_reason, fencing_epoch,"
+                " verify_profile, created_seq)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)",
                 (
                     job.job_id,
                     job.task_id,
                     job.attempt_id,
                     job.commit,
                     job.base_commit,
+                    lease_until,
+                    self.worker_label,
+                    os.getpid(),
+                    BOOT_ID,
                     STATUS_RUNNING,
                     job.fencing_epoch,
                     job.verify_profile,
                 ),
             )
+
+    @contextmanager
+    def _heartbeat(self, job: _Job):
+        """Renew this job's lease while its verification commands are running."""
+        interval = max(1.0, min(60.0, float(settings.verify_lease_seconds) / 3.0))
+        stop = threading.Event()
+
+        def beat() -> None:
+            while not stop.wait(interval):
+                try:
+                    with self.database.transaction() as conn:
+                        conn.execute(
+                            "UPDATE verify_jobs SET lease_until = ?"
+                            " WHERE job_id = ? AND status = ?",
+                            (
+                                (
+                                    datetime.now(UTC)
+                                    + timedelta(seconds=settings.verify_lease_seconds)
+                                ).isoformat(),
+                                job.job_id,
+                                STATUS_RUNNING,
+                            ),
+                        )
+                except Exception:  # noqa: BLE001 - one missed beat must not kill verify
+                    # The lease will simply expire; the sweeper will mark this
+                    # job aborted and _settle refuses to publish its late result.
+                    pass
+
+        thread = threading.Thread(target=beat, name=f"verify-heartbeat-{job.job_id}", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join(timeout=2.0)
 
     def _overlay(self, job: _Job, *, commit: str) -> _OverlayContext:
         return _OverlayContext(self.overlays, commit=commit, job_id=job.job_id)
@@ -417,6 +468,28 @@ class VerifyWorker:
         receipt["receipt_hash"] = receipt_hash
 
         with self.database.transaction() as conn:
+            job_row = conn.execute(
+                "SELECT status FROM verify_jobs WHERE job_id = ?", (job.job_id,)
+            ).fetchone()
+            if job_row is None:
+                raise VerifyError(f"unknown verify job: {job.job_id}")
+            if str(job_row["status"]) != STATUS_RUNNING:
+                # The sweeper aborted this job because its heartbeat stopped and
+                # queued a replacement. A late result from the old run must not
+                # write a receipt or move the task; the replacement owns the
+                # current outcome.
+                return VerifyOutcome(
+                    job_id=job.job_id,
+                    status=str(job_row["status"]),
+                    failure_reason=None,
+                    receipt_id=None,
+                    receipt_hash=None,
+                    baseline_exit_code=baseline_exit_code,
+                    head_exit_code=head_exit_code,
+                    new_test_files=new_test_files,
+                    replayed=False,
+                    next_status=TaskStatus.VERIFYING,
+                )
             existing = self._existing_receipt(conn, job)
             if existing is not None:
                 return self._replay(conn, existing)
@@ -461,7 +534,7 @@ class VerifyWorker:
                     head_exit_code,
                     receipt_hash,
                     receipt["receipt_id"],
-                    "verify-worker-1",
+                    self.worker_label,
                     job.job_id,
                 ),
             )

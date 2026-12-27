@@ -195,6 +195,20 @@ def pool_status(principal: _guard("harness:pool"), database: DatabaseDep) -> dic
     return _pool_status(_service(), database)
 
 
+@router.get("/pool/usage")
+def pool_usage(principal: _guard("harness:pool")) -> dict[str, Any]:
+    """Lightweight usage view for the observatory: totals + hourly buckets only.
+
+    Deliberately skips roster discovery, inventory probes and declaration lists:
+    a read-only trend chart should not re-run CLI probes it never displays.
+    """
+    service = _service()
+    return {
+        "usage": service.usage_summary(),
+        "timeline": service.usage_timeline(),
+    }
+
+
 @router.post("/pool/declaration")
 def pool_declaration(
     body: dict[str, Any],

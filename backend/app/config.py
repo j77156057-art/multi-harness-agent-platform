@@ -119,6 +119,10 @@ class Settings:
         #: 数据生命周期清理周期（秒）：助手 trace / 孤儿 live 文件 / 失效 key 文件；
         #: 默认每天一次，``0`` 关掉。
         self.data_prune_seconds: int = int(os.environ.get("AP_DATA_PRUNE_SECONDS", "86400"))
+        #: 自动备份周期（秒）：state.db + archives/assistant；默认每天一次，``0`` 关掉。
+        self.data_backup_seconds: int = int(os.environ.get("AP_DATA_BACKUP_SECONDS", "86400"))
+        #: 自动备份保留份数（只清时间戳命名的旧备份目录）。
+        self.data_backup_keep: int = int(os.environ.get("AP_DATA_BACKUP_KEEP", "7"))
         #: 助手 trace（``data/assistant/trace/run-*.jsonl``）保留天数。
         self.assistant_trace_keep_days: int = int(
             os.environ.get("AP_ASSISTANT_TRACE_KEEP_DAYS", "30")

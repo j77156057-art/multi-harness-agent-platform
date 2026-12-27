@@ -22,6 +22,7 @@ import json
 import os
 import sqlite3
 import uuid
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -37,7 +38,7 @@ from app.db.connection import Database
 from app.events.store import EventStore
 from app.git.repo import CanonicalRepo, run_git
 from app.git.worktree import WorktreeError, WorktreeManager, _force_rmtree
-from app.lease.service import expire_stale_leases, parse_iso
+from app.lease.service import expire_stale_leases, lease_is_live, parse_iso
 from app.merge.outputs import dependency_output_satisfied
 from app.projects.purge import TRASH_RETAIN_DAYS, purge_due_projects_detailed
 from app.scheduler.report import SweepReport
@@ -46,6 +47,11 @@ from app.tasks.service import close_attempt
 from app.verify.worker import STATUS_ABORTED, STATUS_QUEUED, STATUS_RUNNING
 
 _AGING_STATES = (TaskStatus.READY.value, TaskStatus.QUEUED.value)
+
+#: Set by the runner only when it stamps a *real* clock (``now is None``).
+#: Tests that inject a synthetic ``now`` keep wall-clock semantics; production
+#: lease expiry uses the monotonic anchor shared with the API process.
+SWEEP_MONOTONIC_NOW: ContextVar[float | None] = ContextVar("SWEEP_MONOTONIC_NOW", default=None)
 
 #: R10 §10: the seven mid-flight states the drift detectors watch.
 _DRIFT_STATES = (
@@ -89,7 +95,12 @@ def sweep_expired_leases(
     迁移逻辑仍在 ``app/lease`` 里，这里只把结果适配成 runner 的报告形状。
     """
     budget_escalated: list[str] = []
-    transitioned = expire_stale_leases(database, now=now, escalated_out=budget_escalated)
+    transitioned = expire_stale_leases(
+        database,
+        now=now,
+        monotonic_now=SWEEP_MONOTONIC_NOW.get(),
+        escalated_out=budget_escalated,
+    )
     return SweepReport(
         sweep="expired_leases",
         actions=len(transitioned) + len(budget_escalated),
@@ -985,9 +996,20 @@ def _verify_lease_round(
         ).fetchone()
         if job is None or str(job["status"]) != STATUS_RUNNING:
             return False
-        anchor = _latest_event_iso(conn, task_id)
-        if anchor is None or now - anchor <= timedelta(seconds=settings.verify_lease_seconds):
-            return False
+        lease_until = job["lease_until"]
+        if lease_until is not None:
+            # New jobs carry their own heartbeat lease. Only a missed heartbeat
+            # (an expired lease) marks the run dead; task-event age is irrelevant
+            # because a long verification legitimately emits no task events.
+            anchor = parse_iso(str(lease_until))
+            if anchor > now:
+                return False
+        else:
+            # Legacy rows written before the job lease existed keep the old
+            # event-age fallback until they finish.
+            anchor = _latest_event_iso(conn, task_id)
+            if anchor is None or now - anchor <= timedelta(seconds=settings.verify_lease_seconds):
+                return False
         conn.execute(
             "UPDATE verify_jobs SET status = ? WHERE job_id = ?",
             (STATUS_ABORTED, str(job["job_id"])),
@@ -1189,12 +1211,18 @@ def _assigned_targets(raw: object) -> list[str]:
 
 
 def _claimable_windows(database: Database, now: datetime) -> list[str]:
-    """Online + 已登记 + 有凭证 + 未满载（按 lease_until 算，过期租约不算占用）。"""
+    """Online + 已登记 + 有凭证 + 未满载（按租约双锚判活，过期租约不算占用）。"""
+    sweep_mono = SWEEP_MONOTONIC_NOW.get()
+    active_by_owner: dict[str, int] = {}
+    for lease in database.read(
+        "SELECT owner, lease_until, grant_wall, grant_mono, boot_id"
+        " FROM leases WHERE kind = 'development' AND released_at IS NULL"
+    ):
+        if lease_is_live(lease, now=now, monotonic_now=sweep_mono):
+            owner = str(lease["owner"])
+            active_by_owner[owner] = active_by_owner.get(owner, 0) + 1
     rows = database.read(
         "SELECT h.harness_id, COALESCE(r.max_parallel_tasks, 1) AS max_parallel_tasks,"
-        " (SELECT COUNT(*) FROM leases l WHERE l.owner = h.harness_id"
-        "  AND l.kind = 'development' AND l.released_at IS NULL AND l.lease_until > ?)"
-        "  AS active_leases,"
         " (SELECT COUNT(*) FROM auth_tokens t WHERE t.subject_type = 'harness'"
         "  AND t.subject_id = h.harness_id AND t.revoked_at IS NULL) AS credentials"
         " FROM harnesses h LEFT JOIN harness_registrations r ON"
@@ -1202,13 +1230,12 @@ def _claimable_windows(database: Database, now: datetime) -> list[str]:
         "  AND r.registration_version = h.registration_version"
         " WHERE h.status = 'online' AND h.registration_version IS NOT NULL"
         " AND h.removed_at IS NULL",
-        (now.isoformat(),),
     )
     return [
         str(row["harness_id"])
         for row in rows
         if int(row["credentials"]) > 0
-        and int(row["active_leases"]) < max(1, int(row["max_parallel_tasks"]))
+        and active_by_owner.get(str(row["harness_id"]), 0) < max(1, int(row["max_parallel_tasks"]))
     ]
 
 
@@ -1770,43 +1797,59 @@ def sweep_worktree_recycle(
     active-workspace count is what ``provision`` checks, and the drill's F7
     exhaustion was exactly a pile of merged/stale attempts.
     """
-    rows = database.read(
-        "SELECT w.attempt_id FROM workspaces w JOIN tasks t ON t.task_id = w.task_id"
-        " WHERE w.status = 'active'"
+    # Lease liveness is evaluated with the same double anchor as expiry: a wall
+    # clock jump must not archive a workspace whose attempt is still alive.
+    sweep_mono = SWEEP_MONOTONIC_NOW.get()
+    leases_by_attempt: dict[str, list[Any]] = {}
+    for lease in database.read(
+        "SELECT attempt_id, lease_until, grant_wall, grant_mono, boot_id, released_at"
+        " FROM leases WHERE kind = 'development'"
+    ):
+        leases_by_attempt.setdefault(str(lease["attempt_id"]), []).append(lease)
+    rows: list[dict[str, str]] = []
+    terminal_states = {
+        "merged",
+        "cancelled",
+        "abandoned",
+        "changes_requested",
+        "escalated",
+        "stale",
+    }
+    paused_states = {"awaiting_human", "plan_drift", "impl_drift"}
+    for row in database.read(
+        "SELECT w.attempt_id, t.status AS task_status, t.current_attempt_id"
+        " FROM workspaces w JOIN tasks t ON t.task_id = w.task_id"
+        " WHERE w.status = 'active' ORDER BY w.rowid"
+    ):
+        attempt_id = str(row["attempt_id"])
+        task_status = str(row["task_status"])
+        current_attempt = row["current_attempt_id"]
         # ``stale`` 也在内：租约一过期，那个 attempt 就死了，它的工位还占着容量
         # 只会把平台自己锁死（"并发工位上限 8/8"，新任务连工位都开不出来）。
         # 归档仍会留底（``archive_and_recycle`` 先打包再删），证据不丢。
-        "   AND (t.status IN ('merged', 'cancelled', 'abandoned', 'changes_requested',"
-        "                    'escalated', 'stale')"
-        # 没有当前 attempt 的任务，它手上那个 attempt 同样已经死了
-        "        OR t.current_attempt_id IS NULL"
-        "        OR (t.current_attempt_id IS NOT NULL"
-        "            AND w.attempt_id != t.current_attempt_id)"
-        # 2026-11-05: 8 个历史工位停在 awaiting_review/approved，租约早已
-        # release、lease_until 也早过期，但没有任何规则回收它们。这里按
-        # 「没有活租约 + 租约已过期」回收：归档校验通过才删（见
-        # archive_and_recycle）。awaiting_human/plan_drift/impl_drift 是可
-        # resume 的暂停态，不自动删，等持有人决定。
-        "        OR (t.status NOT IN ('awaiting_human', 'plan_drift', 'impl_drift')"
-        "            AND EXISTS (SELECT 1 FROM leases l"
-        "                         WHERE l.attempt_id = w.attempt_id"
-        "                           AND l.kind = 'development'"
-        "                           AND l.lease_until <= ?)"
-        "            AND NOT EXISTS (SELECT 1 FROM leases l"
-        "                            WHERE l.attempt_id = w.attempt_id"
-        "                              AND l.kind = 'development'"
-        "                              AND l.released_at IS NULL"
-        "                              AND l.lease_until > ?))"
-        # 「目录残留但无租约」：active 行却一行 development lease 都没有，
-        # 说明领取/租约写入在崩溃里丢了，工位是孤儿。
-        "        OR (t.status NOT IN ('awaiting_human', 'plan_drift', 'impl_drift')"
-        "            AND NOT EXISTS (SELECT 1 FROM leases l"
-        "                            WHERE l.attempt_id = w.attempt_id"
-        "                              AND l.kind = 'development'))"
-        "       )"
-        " ORDER BY w.rowid",
-        (now.isoformat(), now.isoformat()),
-    )
+        if (
+            task_status in terminal_states
+            or current_attempt is None
+            or (current_attempt is not None and attempt_id != str(current_attempt))
+        ):
+            rows.append({"attempt_id": attempt_id})
+            continue
+        # awaiting_human/plan_drift/impl_drift are resumable pauses; their
+        # workspace is left for the owner to decide.
+        if task_status in paused_states:
+            continue
+        leases = leases_by_attempt.get(attempt_id, [])
+        expired = any(
+            not lease_is_live(lease, now=now, monotonic_now=sweep_mono) for lease in leases
+        )
+        live_unreleased = any(
+            lease["released_at"] is None and lease_is_live(lease, now=now, monotonic_now=sweep_mono)
+            for lease in leases
+        )
+        # 2026-11-05: 历史工位停在 awaiting_review/approved，租约已过期没规则回收；
+        # 按「没有任何活租约 + 至少一条过期」或「一行租约都没有」回收。
+        if (leases and expired and not live_unreleased) or not leases:
+            rows.append({"attempt_id": attempt_id})
     # 孤儿扫描只认白名单（ORPHAN_ROOT_ALLOWLIST），并且只扫本库有 workspace
     # 行的 root。绝不再从任意 workspace 行的父目录推导 —— 2026-11-06 的
     # <tmp>\* / .worktrees\codex\* 越界删除就是那样来的。

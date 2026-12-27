@@ -9413,14 +9413,42 @@ const RUNNING_STATUSES = new Set(['claimed', 'in_progress', 'verifying']);
   // 单飞：定时轮询撞上上一轮未归时不叠加；手动刷新（probe）等在途跑完后补一次，
   // 避免「点刷新没探池」「慢接口越堆越多」。
   let refreshInFlight = null;
+  let refreshInFlightScope = '';
+  let refreshQueued = null;
+  let refreshQueuedProbe = false;
+  const refreshScopeKey = () => String(((projectOf && projectOf()) || {}).id || '');
   function refresh(options) {
+    const wantProbe = Boolean(options && options.probe);
+    const scope = refreshScopeKey();
     if (refreshInFlight) {
-      if (!(options && options.probe)) return refreshInFlight;
-      return refreshInFlight.then(() => refresh(options));
+      // Same project + ordinary refresh: share the in-flight request. A probe
+      // request or a project switch must eventually run again: the old result
+      // is discarded as stale, so returning the old promise would leave the new
+      // project waiting for the next 15-second timer.
+      if (refreshInFlightScope === scope && !wantProbe) return refreshInFlight;
+      if (refreshQueued) {
+        refreshQueuedProbe = refreshQueuedProbe || wantProbe;
+        return refreshQueued;
+      }
+      refreshQueuedProbe = wantProbe;
+      const runNext = () => {
+        refreshQueued = null;
+        const probe = refreshQueuedProbe;
+        refreshQueuedProbe = false;
+        return refresh(probe ? { probe: true } : {});
+      };
+      refreshQueued = refreshInFlight.then(runNext, runNext);
+      return refreshQueued;
     }
-    refreshInFlight = runRefresh(options).finally(() => {
-      refreshInFlight = null;
+    refreshInFlightScope = scope;
+    let current;
+    current = runRefresh(options).finally(() => {
+      if (refreshInFlight === current) {
+        refreshInFlight = null;
+        refreshInFlightScope = '';
+      }
     });
+    refreshInFlight = current;
     return refreshInFlight;
   }
 

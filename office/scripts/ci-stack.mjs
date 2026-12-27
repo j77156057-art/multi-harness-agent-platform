@@ -9,7 +9,7 @@
 //   4. vite dev server
 //   5. node scripts/verify.mjs
 // 失败或中断都会杀掉两个子进程并删掉临时目录。
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import net from 'node:net';
@@ -116,6 +116,10 @@ const env = {
   AP_WORKTREE_ROOT: join(dataDir, 'wt'),
   AP_EXPORT_DIR: join(dataDir, 'exports'),
   AP_MODEL_HOME: modelHome,
+  // Keep background sweeps/merges out of the UI smoke DB (they would move
+  // state between tests). Scheduler sweeps, periodic jobs and backups are
+  // covered by backend pytest (test_sweeper*, test_ops_cli_once,
+  // test_data_lifecycle), which CI runs before this stack.
   AP_SWEEPER_ENABLED: '0',
   AP_RUNTIME_AUTO_MERGE: '0',
 };
@@ -145,26 +149,74 @@ async function waitFor(url, label, timeoutMs = 120000) {
   throw new Error(`${label} did not answer at ${url}`);
 }
 
-function shutdown(code) {
-  for (const child of children) {
-    if (!child.killed) {
+let shuttingDown = false;
+async function shutdown(code) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const alive = () => children.filter((child) => child.exitCode === null && child.signalCode === null);
+  if (process.platform === 'win32') {
+    // SIGTERM does not kill a process tree on Windows. taskkill /T takes the
+    // Vite child, workers and any git subprocesses with it.
+    for (const child of alive()) {
+      if (!child.pid) continue;
+      try {
+        execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+      } catch {
+        // already exited
+      }
+    }
+  } else {
+    for (const child of alive()) {
       try {
         child.kill('SIGTERM');
       } catch {
         // already gone
       }
     }
+    const deadline = Date.now() + 4000;
+    while (alive().length && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    for (const child of alive()) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // already gone
+      }
+    }
   }
+  // Detached workers are not in `children`; the temp dir is unique to this run,
+  // so anything still carrying it in its command line belongs to the stack.
   try {
-    rmSync(dataDir, { recursive: true, force: true });
+    if (process.platform === 'win32') {
+      const needle = dataDir.replace(/'/g, "''");
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('${needle}') -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+        ],
+        { stdio: 'ignore', timeout: 15000 },
+      );
+    } else {
+      execFileSync('pkill', ['-f', dataDir], { stdio: 'ignore' });
+    }
   } catch {
-    // best effort
+    // best effort: nothing else of ours is left
+  }
+  await new Promise((resolve) => setTimeout(resolve, process.platform === 'win32' ? 500 : 150));
+  try {
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  } catch {
+    // best effort; the OS may still hold a log handle briefly
   }
   process.exit(code);
 }
 
-process.on('SIGINT', () => shutdown(130));
-process.on('SIGTERM', () => shutdown(143));
+process.on('SIGINT', () => { void shutdown(130); });
+process.on('SIGTERM', () => { void shutdown(143); });
 
 try {
   console.log(`[ci] data=${dataDir}`);
@@ -370,8 +422,8 @@ try {
   });
   const verifyCode = await waitForExit(verify);
   if (ollamaServing) ollama.close();
-  shutdown(verifyCode);
+  await shutdown(verifyCode);
 } catch (error) {
   console.error(`[ci] ${error.message}`);
-  shutdown(1);
+  await shutdown(1);
 }

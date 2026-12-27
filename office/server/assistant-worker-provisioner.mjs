@@ -11,8 +11,10 @@ import {execFile, spawn} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {promisify} from 'node:util';
+import {createKeyedLock, probeFoundNothing} from './provision-lock.mjs';
 
 const execFileAsync = promisify(execFile);
+const PROBE_FAILED = '无法确认助手 worker 是否在运行（进程探测失败），请稍后重试';
 
 const ASSISTANT_ID = 'office-assistant';
 const GROUP_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
@@ -50,8 +52,9 @@ export function createAssistantWorkerProvisioner({
           timeout: 5000,
         });
         return parseAssistantProcesses(stdout, group) > 0;
-      } catch {
-        return false;
+      } catch (error) {
+        if (probeFoundNothing(error)) return false;
+        throw new Error(PROBE_FAILED);
       }
     }
     const script =
@@ -66,7 +69,7 @@ export function createAssistantWorkerProvisioner({
       );
       return parseAssistantProcesses(stdout, group) > 0;
     } catch {
-      return false;
+      throw new Error(PROBE_FAILED);
     }
   }
 
@@ -91,7 +94,7 @@ export function createAssistantWorkerProvisioner({
   async function issueCredential() {
     const {stdout} = await execFileAsync(
       pythonExe,
-      ['-m', 'app.auth', 'issue', '--type', 'harness', '--id', ASSISTANT_ID, '--label', '平台助手'],
+      ['-m', 'app.auth', 'issue', '--type', 'harness', '--id', ASSISTANT_ID, '--label', '平台助手', '--rotate'],
       {cwd: path.join(root, 'backend'), timeout: 60000, windowsHide: true},
     );
     const payload = JSON.parse(String(stdout).trim().split('\n').pop());
@@ -135,6 +138,49 @@ export function createAssistantWorkerProvisioner({
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const waits = () => _deps.waits ?? (process.env.NODE_ENV === 'test' ? 2 : 30);
   const isAnchored = (group) => (_deps.anchored ? _deps.anchored(group) : anchored(group));
+  const withKeyLock = createKeyedLock();
+
+  async function ensureLocked(wanted) {
+    let running;
+    try {
+      running = await runningFor(wanted);
+    } catch (error) {
+      return {ready: false, started: false, reason: String(error?.message || error)};
+    }
+    if (running && isAnchored(wanted)) {
+      return {ready: true, started: false, reason: '这个群的助手已经就位'};
+    }
+    let started = false;
+    let pid = null;
+    if (!running) {
+      try {
+        if (!readKey()) await issueCredential();
+        pid = spawnAssistant(wanted);
+        started = true;
+      } catch (error) {
+        return {ready: false, started: false, reason: String(error?.message || error)};
+      }
+    }
+    for (let attempt = 0; attempt < waits(); attempt += 1) {
+      await sleep(500);
+      if (isAnchored(wanted)) {
+        return {
+          ready: true,
+          started,
+          pid,
+          reason: started ? '已为这个群启动助手 worker' : '这个群的助手正在就位',
+        };
+      }
+    }
+    return {
+      ready: false,
+      started,
+      pid,
+      reason: started
+        ? '助手 worker 已启动，但还没有锚定完成'
+        : '这个群的助手 worker 在跑但还没锚定完成',
+    };
+  }
 
   return {
     /**
@@ -144,39 +190,9 @@ export function createAssistantWorkerProvisioner({
     async ensure({group}) {
       const wanted = String(group || '').trim();
       if (!GROUP_ID.test(wanted)) return {ready: false, started: false, reason: '群 id 不合法'};
-      if ((await runningFor(wanted)) && isAnchored(wanted)) {
-        return {ready: true, started: false, reason: '这个群的助手已经就位'};
-      }
-      let started = false;
-      let pid = null;
-      if (!(await runningFor(wanted))) {
-        try {
-          if (!readKey()) await issueCredential();
-          pid = spawnAssistant(wanted);
-          started = true;
-        } catch (error) {
-          return {ready: false, started: false, reason: String(error?.message || error)};
-        }
-      }
-      for (let attempt = 0; attempt < waits(); attempt += 1) {
-        await sleep(500);
-        if (isAnchored(wanted)) {
-          return {
-            ready: true,
-            started,
-            pid,
-            reason: started ? '已为这个群启动助手 worker' : '这个群的助手正在就位',
-          };
-        }
-      }
-      return {
-        ready: false,
-        started,
-        pid,
-        reason: started
-          ? '助手 worker 已启动，但还没有锚定完成'
-          : '这个群的助手 worker 在跑但还没锚定完成',
-      };
+      // Two questions for the same group must not both "see no worker" and
+      // spawn one each. Different groups still run independently.
+      return withKeyLock(wanted, () => ensureLocked(wanted));
     },
   };
 }

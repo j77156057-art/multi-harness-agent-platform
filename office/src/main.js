@@ -150,6 +150,35 @@ let openingMembers = [];
 let openingAdminCandidates = { ids: [], names: {} };
 let office = null;
 let officePending = null;
+
+// 懒加载的办公室模块失败时，不能只留一片空白：给出原因和可点的重试。
+// 只有当前没有已挂载实例时才接管 #aoWorkspace，避免把正常界面换成报错页。
+function showOfficeLoadFailure(error, retry) {
+  const host = $('#aoWorkspace');
+  if (!host || office) return;
+  host.replaceChildren();
+  const box = document.createElement('div');
+  box.setAttribute('role', 'alert');
+  box.style.cssText =
+    'max-width:560px;margin:72px auto;padding:24px;border:1px solid #E4DED2;border-radius:14px;background:#FFFDF9;color:#2B2621;line-height:1.7;';
+  const title = document.createElement('h2');
+  title.textContent = '办公室视图没能加载';
+  title.style.cssText = 'margin:0 0 8px;font-size:20px;';
+  const detail = document.createElement('p');
+  detail.textContent = `模块下载失败：${String((error && error.message) || error)}。项目数据没有丢失，可以稍后重试或刷新页面。`;
+  detail.style.cssText = 'margin:0 0 16px;color:#5B5348;';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'project-new primary';
+  button.textContent = '重试加载';
+  button.addEventListener('click', () => {
+    button.disabled = true;
+    button.textContent = '加载中…';
+    retry();
+  });
+  box.append(title, detail, button);
+  host.append(box);
+}
 let adminAgent = null;
 let adminAgentPromise = null;
 let pendingAdminHarness = ADMIN_IDENTITY;
@@ -404,18 +433,9 @@ const projectWorkspace = mountProjectWorkspace({
     // 这里刻意不再拼 project.members —— 成员名单不是"平台上现在有哪些窗口"，
     // 拼进来正好会掩盖"新注册的窗口没进候选"这个缺陷（P2-7）。
     applyWizardCandidates();
-    if (relayProject) {
-      // 换项目时先把上一份转接视图收掉：它自己挂着 15 秒轮询，留着会一直读信箱。
-      relayView?.destroy?.();
-      relayView = null;
-      void mountRelayView(project);
-    } else {
-      // 从转接项目切回派单项目时也要收掉信箱轮询，不能让它留在后台继续读。
-      relayView?.destroy?.();
-      relayView = null;
-      $('#aoRelay').replaceChildren();
-      if (!office && !officePending) {
-      // 办公室主体只在进项目时挂载：懒加载，首屏包不带这 8000 行。
+    // 懒加载的办公室模块：失败可重试；成功挂载后由办公室自己刷新。
+    const mountOffice = () => {
+      if (office || officePending) return;
       officePending = import('./flat-office.js')
         .then(({ mountFlatOffice }) => {
           officePending = null;
@@ -448,8 +468,23 @@ const projectWorkspace = mountProjectWorkspace({
         })
         .catch((error) => {
           officePending = null;
-          console.error('[office] 办公室视图加载失败，再进一次项目可重试', error);
+          console.error('[office] 办公室视图加载失败，可点重试重新加载', error);
+          showOfficeLoadFailure(error, mountOffice);
         });
+    };
+    if (relayProject) {
+      // 换项目时先把上一份转接视图收掉：它自己挂着 15 秒轮询，留着会一直读信箱。
+      relayView?.destroy?.();
+      relayView = null;
+      void mountRelayView(project);
+    } else {
+      // 从转接项目切回派单项目时也要收掉信箱轮询，不能让它留在后台继续读。
+      relayView?.destroy?.();
+      relayView = null;
+      $('#aoRelay').replaceChildren();
+      // 办公室主体只在进项目时挂载：懒加载，首屏包不带这 8000 行。
+      if (!office && !officePending) {
+        mountOffice();
       } else if (office) {
         void office.refresh();
       }
